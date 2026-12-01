@@ -256,10 +256,12 @@ static void *menu_getter(void) { return &flag_reference; }
  * flag. Here it runs at once on the flag, as a task of the loader's
  * priority would; `card_paused` keeps it from running (a card task that
  * has not been scheduled yet), and `card_flag_failure` fails the wake. */
-static void (*card_callback)(void *self, uint32_t events);
+static void (*card_callback)(void *self, uintptr_t events);
 static void *card_self;
 static int card_paused, card_flag_failure, card_tasks;
-static void worker_init(void *worker, void (*callback)(void *, uint32_t), uint32_t mask,
+static struct nlr_wake_message *card_message;
+static uint32_t message_sends;
+static void worker_init(void *worker, void (*callback)(void *, uintptr_t), uint32_t mask,
                         struct nlr_task_config *config)
 {
     assert(mask == 1u && config && config->stack_bytes >= 0x4000u);
@@ -282,6 +284,16 @@ static int32_t wake(void *p, uint32_t mask)
         return 0;
     }
     assert(p == flag && mask == 8); wakes++; return 0;
+}
+static int32_t wake_message(void *flag_pointer, struct nlr_wake_message *message)
+{
+    assert(flag_pointer == (uint8_t *)card_self + NLR_WORKER_FLAG_OFFSET);
+    assert(message == &runtime.native_card->card_wake && message->owner == card_self);
+    message_sends++;
+    card_message = message;
+    if (card_flag_failure) return -1;
+    if (!card_paused) card_callback(card_self, (uintptr_t)message);
+    return 0;
 }
 /* The time service's delay (time.c): this model has none, the plain delay
  * below is the one waited with. */
@@ -313,7 +325,7 @@ static void sleep_ms(uint32_t ms)
                              __ATOMIC_RELEASE);
         else if (card_paused) {
             card_paused = 0;
-            card_callback(card_self, 1u);
+            card_callback(card_self, runtime.load.svc->wake_family == NLR_WAKE_MESSAGE ? (uintptr_t)card_message : 1u);
         }
     }
 }
@@ -363,6 +375,7 @@ const struct nlr_native_card_services nlr_native_card_services = {
     .menu = {.callee = menu_getter, .wake_mask = 8},
 };
 const struct nlr_services nlr_services = {
+    .gui_mask_capable = 1,
     .alloc = allocate, .release = release, .native_card = &nlr_native_card_services,
     .cache_before_read = cache_invalidate, .cache_after_read = cache_clean, .flag_set = wake,
     .resources = &resource_services, .sleep_ms = sleep_ms,
@@ -460,6 +473,7 @@ static void reset(int new_journal)
     writes = flushes = closes = submissions = wakes = starts = publishes = 0;
     readiness = 0; probe_failure = probe_failure_once = 0;
     escape_answer = settles = 0;
+    card_message = 0; message_sends = 0;
     card_self = 0; card_callback = 0; card_paused = card_flag_failure = card_tasks = 0;
     loader_task = 1; release_ticket = 0; release_after = sleeps = 0;
     worker_task = release_busy = 0;
@@ -1109,6 +1123,36 @@ int main(void)
     }
     unaligned_fault = 0;
     assert(!runtime.native_card->uncertain);
+    /* Message-worker transport uses a boot token, not ticket memory.
+     * Normal snapshot/read/commit code remains the real native-card path. */
+    reset(1);
+    struct nlr_services message_services = nlr_services;
+    message_services.wake_family = NLR_WAKE_MESSAGE;
+    message_services.flag_wake = wake_message;
+    runtime.load.svc = &message_services;
+    assert(nlr_native_card_snapshot(&runtime) == NLR_OK);
+    assert(message_sends && runtime.native_card->card_wake.state == 0);
+    uint32_t before_message_sends = message_sends;
+    card_paused = 1;
+    assert(nlr_native_card_snapshot(&runtime) == NLR_BUSY);
+    assert(runtime.native_card->card_wake.state & NLR_WAKE_QUEUED);
+    struct nlr_wake_message alien = {0};
+    card_callback(card_self, (uintptr_t)&alien);
+    card_callback(card_self, 1u); /* never reinterpret an unknown message as a mask */
+    assert(runtime.native_card->card_wake.state & NLR_WAKE_QUEUED);
+    card_paused = 0;
+    card_callback(card_self, (uintptr_t)card_message); /* timed-out ticket no longer exists */
+    assert(runtime.native_card->card_wake.state == 0);
+    assert(nlr_native_card_snapshot(&runtime) == NLR_OK);
+    assert(message_sends == before_message_sends + 2u);
+    struct nlr_native_card_ticket *early = &runtime.native_card->tickets[1];
+    early->operation = NLR_NATIVE_CARD_SNAPSHOT;
+    early->sequence = 0;
+    early->state = NLR_NATIVE_CARD_TICKET_QUEUED;
+    assert(nlr_native_card_snapshot(&runtime) == NLR_OK);
+    assert(early->state == NLR_NATIVE_CARD_TICKET_DONE);
+    assert(runtime.native_card->card_wake.state == 0);
+    early->state = NLR_NATIVE_CARD_TICKET_FREE;
     for (unsigned n = 0; n < allocation_count; n++) free(allocations[n]);
     puts("native card ownership and failure tests passed");
     return 0;

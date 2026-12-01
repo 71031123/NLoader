@@ -1076,7 +1076,7 @@ mod tests {
         for seq in count - 15..=count {
             let slot = ((seq - 1) & 15) as usize;
             let offset = entries.offset + slot * 8;
-            let tag = ((seq & 0x00ff_ffff) as u32) << 8 | u32::from(b'F');
+            let tag = (((seq & 0x00ff_ffff) as u32) << 8) | u32::from(b'F');
             wrap.candidates[0].bytes[offset..offset + 4].copy_from_slice(&tag.to_le_bytes());
             wrap.candidates[0].bytes[offset + 4..offset + 8]
                 .copy_from_slice(&(-2i32).to_le_bytes());

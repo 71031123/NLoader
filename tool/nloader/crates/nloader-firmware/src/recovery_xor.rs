@@ -275,12 +275,14 @@ fn correct_t3(images: &[&[u8]], t1: &Table, t2: &Table, t3: &mut Table) -> Resul
         let mut ambiguous = false;
         for candidate in 0..128 {
             let count = frequencies[candidate] + frequencies[candidate ^ 255];
-            if count > best_count {
-                best_pair = Some(candidate);
-                best_count = count;
-                ambiguous = false;
-            } else if count == best_count {
-                ambiguous = true;
+            match count.cmp(&best_count) {
+                std::cmp::Ordering::Greater => {
+                    best_pair = Some(candidate);
+                    best_count = count;
+                    ambiguous = false;
+                }
+                std::cmp::Ordering::Equal => ambiguous = true,
+                std::cmp::Ordering::Less => {}
             }
         }
         let candidate = best_pair.ok_or(Error::Recovery("empty XOR correction block"))?;

@@ -35,6 +35,83 @@ uint64_t nlr_probe_response(uint64_t challenge)
     return (rotated ^ (rotated << 13)) + 0x311u;
 }
 
+/* Registry-backed owners are supplied by runtime.c. Standalone executor
+ * test binaries explicitly provide their own no-runtime discovery stub. */
+static struct nlr_owner_book *current_book(void)
+{
+    return nlr_owner_book_find(0);
+}
+static struct nlr_owner_slot *owner_reserve(struct nlr_owner_book *book)
+{
+    if (!book || __atomic_load_n(&book->halted, __ATOMIC_ACQUIRE)) return 0;
+    for (uint32_t n = 0; n < NLR_OWNER_SLOTS; n++) {
+        uint32_t empty = NLR_OWNER_EMPTY;
+        if (__atomic_compare_exchange_n(&book->slots[n].state, &empty,
+                 NLR_OWNER_RESERVED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&book->halted, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&book->slots[n].state, NLR_OWNER_EMPTY, __ATOMIC_RELEASE);
+                return 0;
+            }
+            return &book->slots[n];
+        }
+    }
+    return 0;
+}
+static int owner_allocate(struct nlr_owner_book *book,
+                           int32_t (*allocate)(uint32_t, void **),
+                           int32_t (*release)(void *), uint32_t bytes, void **out)
+{
+    *out = 0;
+    struct nlr_owner_slot *slot = book ? owner_reserve(book) : 0;
+    if (book && !slot) return NLR_EXEC_RESTORE;
+    int result = allocate(bytes, out);
+    if (slot) {
+        slot->request = *out; slot->bytes = bytes; slot->result = result;
+        slot->allocator = allocate; slot->releaser = release;
+        __atomic_store_n(&slot->state, *out ? NLR_OWNER_LIVE : NLR_OWNER_EMPTY,
+                         __ATOMIC_RELEASE);
+    }
+    if (result != NLR_OK && *out) {
+        if (nlr_owner_release(book, release, *out) != NLR_OK)
+            return NLR_EXEC_RESTORE;
+        *out = 0;
+    }
+    if (book && __atomic_load_n(&book->halted, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
+    return result;
+}
+int nlr_owner_release(struct nlr_owner_book *book,
+                       int32_t (*release)(void *), void *request)
+{
+    if (!request) return NLR_OK;
+    if (!release) return NLR_NOT_READY;
+    struct nlr_owner_slot *slot = 0;
+    if (book) {
+        for (uint32_t n = 0; n < NLR_OWNER_SLOTS; n++)
+            if (__atomic_load_n(&book->slots[n].state, __ATOMIC_ACQUIRE) != NLR_OWNER_EMPTY &&
+                book->slots[n].request == request) { slot = &book->slots[n]; break; }
+        uint32_t live = NLR_OWNER_LIVE;
+        if (!slot || slot->releaser != release ||
+            !__atomic_compare_exchange_n(&slot->state, &live, NLR_OWNER_RELEASING,
+                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
+    }
+    int result = release(request);
+    if (slot) {
+        slot->result = result;
+        if (result == NLR_OK) {
+            slot->request = 0; slot->bytes = 0;
+            __atomic_store_n(&slot->state, NLR_OWNER_EMPTY, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&slot->state, NLR_OWNER_UNCERTAIN, __ATOMIC_RELEASE);
+            __atomic_store_n(&book->halted, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    return result;
+}
+int nlr_release_owned(const struct nlr_services *s, void *request)
+{
+    return s ? nlr_owner_release(nlr_owner_book_find(s), s->release, request) : NLR_NOT_READY;
+}
+
 /* Acquire one allocation of `request` bytes, from `allocate` (given back
  * with `release`) under the books `svc` keeps, that really holds a complete
  * `region` starting at its first `region` boundary: the `needed` bytes from
@@ -62,6 +139,7 @@ uint64_t nlr_probe_response(uint64_t challenge)
  * refuses every later attempt.
  */
 static int acquire_region(const struct nlr_exec_services *svc,
+                          struct nlr_owner_book *book,
                           int32_t (*allocate)(uint32_t bytes, void **out),
                           int32_t (*release)(void *allocation),
                           uint32_t request, uint32_t region, uint32_t needed,
@@ -86,8 +164,10 @@ static int acquire_region(const struct nlr_exec_services *svc,
             ask = room < request ? room : request;
         }
         void *allocation = 0;
-        if (allocate(ask, &allocation) != 0 || !allocation) {
-            result = NLR_NOT_READY;
+        int allocated = owner_allocate(book, allocate, release, ask, &allocation);
+        if (allocated != NLR_OK || !allocation) {
+            result = allocated == NLR_EXEC_RESTORE ? NLR_EXEC_RESTORE : NLR_NOT_READY;
+            if (allocation) *out_allocation = allocation;
             break;
         }
         /* Whatever was asked for, the allocator maps the whole span: if
@@ -108,9 +188,10 @@ static int acquire_region(const struct nlr_exec_services *svc,
         }
         uintptr_t base = (uintptr_t)allocation;
         if (base > UINTPTR_MAX - request) {
-            if (release(allocation) != 0) {
+            if (nlr_owner_release(book, release, allocation) != 0) {
                 *out_allocation = allocation;
-                return NLR_EXEC_RESTORE;
+                result = NLR_EXEC_RESTORE;
+                break;
             }
             result = NLR_BOUNDS;
             break;
@@ -120,9 +201,10 @@ static int acquire_region(const struct nlr_exec_services *svc,
             /* The alignment slack this request paid for is not enough: a
              * different allowance may be, which is the caller's to try. The
              * block itself is whole, so it goes straight back. */
-            if (release(allocation) != 0) {
+            if (nlr_owner_release(book, release, allocation) != 0) {
                 *out_allocation = allocation;
-                return NLR_EXEC_RESTORE;
+                result = NLR_EXEC_RESTORE;
+                break;
             }
             result = NLR_BOUNDS;
             break;
@@ -145,13 +227,14 @@ static int acquire_region(const struct nlr_exec_services *svc,
         break;
     }
     for (uint32_t n = 0; n < held_count; n++)
-        if (release(held[n]) != 0) {
-            /* The usable block, if there was one, is already the caller's;
-             * this one is the owner that cannot be given back. */
-            *out_allocation = held[n];
+        if (nlr_owner_release(book, release, held[n]) != NLR_OK) {
+            /* Every failed owner remains in book, including an already
+             * acquired usable block. Never overwrite one with another. */
+            if (!*out_allocation) *out_allocation = held[n];
             *out_page = 0;
-            return NLR_EXEC_RESTORE;
+            result = NLR_EXEC_RESTORE;
         }
+
     return result;
 }
 
@@ -162,7 +245,8 @@ static int acquire_region(const struct nlr_exec_services *svc,
  * for the request is taken out of the way in its own size first, and
  * nothing is asked for that the allocator cannot grant whole. 0 when the
  * block cannot be had whole. */
-void *nlr_exec_grant_alloc(const struct nlr_exec_services *books,
+void *nlr_exec_grant_alloc_owned(const struct nlr_exec_services *books,
+                                  struct nlr_owner_book *book,
                            int32_t (*allocate)(uint32_t bytes, void **out),
                            int32_t (*release)(void *allocation),
                            uint32_t bytes)
@@ -171,10 +255,21 @@ void *nlr_exec_grant_alloc(const struct nlr_exec_services *books,
         return 0;
     void *allocation = 0;
     uint8_t *page = 0;
-    if (acquire_region(books, allocate, release, bytes, 16u, bytes,
+    if (acquire_region(books, book, allocate, release, bytes, 16u, bytes,
                        &allocation, &page) != NLR_OK)
         return 0;
     return allocation;
+}
+
+void *nlr_exec_grant_alloc(const struct nlr_exec_services *books,
+                           int32_t (*allocate)(uint32_t bytes, void **out),
+                           int32_t (*release)(void *allocation), uint32_t bytes)
+{
+    /* Callers without a registered boot root must provide an explicit book
+     * through nlr_exec_grant_alloc_owned; never lose held-block ownership. */
+    struct nlr_owner_book *book = current_book();
+    if (!book) return 0;
+    return nlr_exec_grant_alloc_owned(books, book, allocate, release, bytes);
 }
 
 #if defined(NLR_STAGE_PREPARE_ONLY) || defined(NLR_STAGE_EXEC)
@@ -186,22 +281,27 @@ extern const struct nlr_exec_services nlr_exec_services;
  * stages that run programs; where they say nothing (no grant_probe) the
  * allocator is taken at its word, as before. A block the allocator handed
  * over together with a failure is given back, so nothing stays held. */
-void *nlr_alloc_whole(const struct nlr_services *services, uint32_t bytes)
+void *nlr_alloc_whole_book(const struct nlr_services *services,
+                            struct nlr_owner_book *book, uint32_t bytes)
 {
-    if (!services || !services->alloc || !services->release || !bytes)
-        return 0;
+    if (!services || !services->alloc || !services->release || !bytes ||
+        (book && __atomic_load_n(&book->halted, __ATOMIC_ACQUIRE))) return 0;
 #if defined(NLR_STAGE_PREPARE_ONLY) || defined(NLR_STAGE_EXEC)
-    if (nlr_exec_services.grant_probe)
-        return nlr_exec_grant_alloc(&nlr_exec_services, services->alloc,
-                                    services->release, bytes);
+    if (nlr_exec_services.grant_probe) {
+        void *allocation = 0;
+        uint8_t *page = 0;
+        if (acquire_region(&nlr_exec_services, book, services->alloc,
+                             services->release, bytes, 16u, bytes,
+                             &allocation, &page) != NLR_OK) return 0;
+        return allocation;
+    }
 #endif
     void *block = 0;
-    if (services->alloc(bytes, &block) != NLR_OK || !block) {
-        if (block)
-            (void)services->release(block);
-        return 0;
-    }
-    return block;
+    return owner_allocate(book, services->alloc, services->release, bytes, &block) == NLR_OK ? block : 0;
+}
+void *nlr_alloc_whole(const struct nlr_services *services, uint32_t bytes)
+{
+    return nlr_alloc_whole_book(services, nlr_owner_book_find(services), bytes);
 }
 
 static int finish(struct nlr_probe_state *state,
@@ -216,7 +316,7 @@ static int finish(struct nlr_probe_state *state,
          svc->audit(state->page, state->region_bytes, svc->flag_writable) != 0))
         return NLR_EXEC_RESTORE;
     state->permissions_touched = 0;
-    if (svc->release(state->allocation) != 0)
+    if (nlr_owner_release(&state->owners, svc->release, state->allocation) != 0)
         return NLR_EXEC_RESTORE;
     state->allocation = 0;
     state->page = 0;
@@ -228,6 +328,7 @@ int nlr_probe_run(struct nlr_probe_state *state,
                   const uint8_t *file, uint32_t bytes, uint32_t manifest_kind,
                   uint64_t challenge, uint32_t prepare_only)
 {
+    if (state && state->owners.halted) return NLR_EXEC_RESTORE;
     if (!state || !svc || !svc->allocate || !svc->release || !svc->audit ||
         !svc->protect || !svc->clean || !svc->invalidate_code || !svc->call)
         return NLR_NOT_READY;
@@ -253,7 +354,7 @@ int nlr_probe_run(struct nlr_probe_state *state,
         return result;
     state->phase = 'A';
     uint32_t allocation_bytes = 2u * state->region_bytes - 1u;
-    result = acquire_region(svc, svc->allocate, svc->release,
+    result = acquire_region(svc, &state->owners, svc->allocate, svc->release,
                             allocation_bytes, state->region_bytes,
                             state->region_bytes, &state->allocation,
                             &state->page);
@@ -385,7 +486,7 @@ static int program_finish(struct nlr_program_state *state,
                        svc->flag_writable) != 0)
             return NLR_EXEC_RESTORE;
     }
-    if (svc->release(state->code_allocation) != 0)
+    if (nlr_owner_release(&state->owners, svc->release, state->code_allocation) != 0)
         return NLR_EXEC_RESTORE;
     state->code_allocation = 0;
     state->data_allocation = 0;
@@ -417,7 +518,8 @@ int nlr_program_finish_stopped(struct nlr_program_state *state,
  * nodes go back at the end, so the program can have them. NLR_BOUNDS asks
  * the caller for the slack method instead; NLR_EXEC_RESTORE as in
  * acquire_region. */
-static int acquire_exact(const struct nlr_exec_services *svc, uint32_t region,
+static int acquire_exact(const struct nlr_exec_services *svc,
+                           struct nlr_owner_book *book, uint32_t region,
                          uint32_t needed, void **out_allocation,
                          uint8_t **out_page)
 {
@@ -444,7 +546,7 @@ static int acquire_exact(const struct nlr_exec_services *svc, uint32_t region,
         if (front + needed > usable) {
             /* Not enough in this node: hold it out of the way whole. */
             void *obstacle = 0;
-            if (svc->allocate(usable, &obstacle) != 0 || !obstacle)
+            if (owner_allocate(book, svc->allocate, svc->release, usable, &obstacle) != 0 || !obstacle)
                 break;
             held[held_count++] = obstacle;
             uint64_t end = svc->grant_end(obstacle);
@@ -457,7 +559,7 @@ static int acquire_exact(const struct nlr_exec_services *svc, uint32_t region,
         if (front) {
             void *filler = 0;
             uint32_t bytes = (uint32_t)(front - guard);
-            if (svc->allocate(bytes, &filler) != 0 || !filler)
+            if (owner_allocate(book, svc->allocate, svc->release, bytes, &filler) != 0 || !filler)
                 break;
             held[held_count++] = filler;
             uint64_t end = svc->grant_end(filler);
@@ -467,7 +569,7 @@ static int acquire_exact(const struct nlr_exec_services *svc, uint32_t region,
             }
         }
         void *allocation = 0;
-        if (svc->allocate(needed, &allocation) != 0 || !allocation)
+        if (owner_allocate(book, svc->allocate, svc->release, needed, &allocation) != 0 || !allocation)
             break;
         uint64_t granted = svc->grant_end(allocation);
         if ((uint64_t)(uintptr_t)allocation != start || !granted ||
@@ -485,15 +587,13 @@ static int acquire_exact(const struct nlr_exec_services *svc, uint32_t region,
         break;
     }
     for (uint32_t n = 0; n < held_count; n++)
-        if (svc->release(held[n]) != 0) {
-            /* The regions, if they were had, are the caller's to record; a
-             * block that cannot go back is the owner that stops later runs. */
-            if (result != NLR_OK) {
-                *out_allocation = held[n];
-                *out_page = 0;
-            }
-            return NLR_EXEC_RESTORE;
+        if (nlr_owner_release(book, svc->release, held[n]) != NLR_OK) {
+            if (!*out_allocation) *out_allocation = held[n];
+            *out_page = 0;
+            result = NLR_EXEC_RESTORE;
         }
+    if (book && book->halted) result = NLR_EXEC_RESTORE;
+
     return result;
 }
 
@@ -510,21 +610,34 @@ static int allocate_program_regions(struct nlr_program_state *state,
          * goes straight back; a refusal falls through to the methods below,
          * whose larger request a fragmented heap may still meet. */
         void *allocation = 0;
-        if (svc->allocate_aligned(region, needed, &allocation) == 0 && allocation) {
+        struct nlr_owner_slot *slot = owner_reserve(&state->owners);
+        if (!slot) return NLR_EXEC_RESTORE;
+        int aligned_result = svc->allocate_aligned(region, needed, &allocation);
+        slot->request = allocation; slot->bytes = needed;
+        slot->releaser = svc->release; slot->result = aligned_result;
+        slot->state = allocation ? NLR_OWNER_LIVE : NLR_OWNER_EMPTY;
+        if (allocation && aligned_result != NLR_OK) {
+            if (nlr_owner_release(&state->owners, svc->release, allocation) != NLR_OK) {
+                state->code_allocation = allocation;
+                return NLR_EXEC_RESTORE;
+            }
+            allocation = 0;
+        }
+        if (aligned_result == NLR_OK && allocation) {
             if (((uintptr_t)allocation & (uintptr_t)(region - 1u)) == 0) {
                 state->code_allocation = allocation;
                 state->code_page = (uint8_t *)allocation;
                 state->allocation_bytes = needed;
                 return NLR_OK;
             }
-            if (svc->release(allocation) != 0) {
+            if (nlr_owner_release(&state->owners, svc->release, allocation) != 0) {
                 state->code_allocation = allocation;
                 state->allocation_bytes = needed;
                 return NLR_EXEC_RESTORE;
             }
         }
     }
-    int exact = acquire_exact(svc, region, needed, &state->code_allocation,
+    int exact = acquire_exact(svc, &state->owners, region, needed, &state->code_allocation,
                               &state->code_page);
     if (exact == NLR_OK) {
         state->allocation_bytes = needed;
@@ -545,7 +658,7 @@ static int allocate_program_regions(struct nlr_program_state *state,
         uint32_t allowance = (attempt == 0u) == (svc->grant_next != 0)
                                  ? region : region / 2u;
         uint32_t request = needed + allowance - 1u;
-        int result = acquire_region(svc, svc->allocate, svc->release,
+        int result = acquire_region(svc, &state->owners, svc->allocate, svc->release,
                                     request, region, needed,
                                     &state->code_allocation,
                                     &state->code_page);
@@ -665,6 +778,7 @@ int nlr_program_run(struct nlr_program_state *state,
                     const struct nlr_program_segments *segments,
                     const struct nlr_api *api, uint32_t prepare_only)
 {
+    if (state && state->owners.halted) return NLR_EXEC_RESTORE;
     if (!state || !segments || !api || !svc || !svc->allocate ||
         !svc->release || !svc->audit || !svc->protect || !svc->clean ||
         !svc->invalidate_code || !svc->call)

@@ -118,7 +118,7 @@ int nlr_native_card_owner_read(struct nlr_native_card_runtime *c,
     const uint8_t *type = at(s, entry, l->volume_type_offset, 1);
     const uint8_t *device_field = at(s, entry, l->volume_device_offset, 8);
     if (!state || !type || !device_field || state[0] != 1u ||
-        type[0] != l->exfat_type)
+        (type[0] != l->exfat_type && type[0] != 3u))
         return NLR_NOT_READY;
     uintptr_t device = (uintptr_t)nlr_native_card_u64(device_field);
     uintptr_t media_table = (uintptr_t)l->media_table;
@@ -600,12 +600,13 @@ void nlr_native_card_wake(struct nlr_runtime *r)
     if (!r || !r->native_card)
         return;
     const struct nlr_native_card_services *s = r->native_card->services;
-    if (s->menu.callee && s->menu.wake_mask && r->load.svc->flag_set) {
+    int32_t (*flag_set_fn)(void *, uint32_t) = s->menu.wake_flag_set ? s->menu.wake_flag_set : (r->load.svc->gui_mask_capable ? r->load.svc->flag_set : 0);
+    if (s->menu.callee && s->menu.wake_mask && flag_set_fn) {
         void *reference = s->menu.callee();
         if (nlr_native_card_ram_span(s, (uintptr_t)reference, 8)) {
             uintptr_t flag = (uintptr_t)nlr_native_card_u64(reference);
             if (nlr_native_card_ram_span(s, flag, NLR_WORKER_SIZE))
-                r->load.svc->flag_set((void *)flag, s->menu.wake_mask);
+                flag_set_fn((void *)flag, s->menu.wake_mask);
         }
     }
 }
@@ -742,7 +743,7 @@ static int ticket_call(struct nlr_runtime *r, struct nlr_native_card_ticket *wan
     nlr_native_card_copy(t->path, want->path, (uint32_t)sizeof t->path);
     t->sequence = __atomic_add_fetch(&c->tickets_issued, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&t->state, NLR_NATIVE_CARD_TICKET_QUEUED, __ATOMIC_RELEASE);
-    if (svc->flag_set(c->card_worker.opaque + NLR_WORKER_FLAG_OFFSET, 1u) != NLR_OK) {
+    if (nlr_worker_wake(svc, &c->card_worker, &c->card_wake, 1u) != NLR_OK) {
         uint32_t queued = NLR_NATIVE_CARD_TICKET_QUEUED;
         if (__atomic_compare_exchange_n(&t->state, &queued, NLR_NATIVE_CARD_TICKET_FREE, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -899,13 +900,13 @@ static void serve(struct nlr_runtime *r, struct nlr_native_card_ticket *t)
 
 /* The card task's event: every queued ticket, oldest first. A ticket
  * queued while this runs sets the flag again, so none is left behind. */
-static void card_task(void *self, uint32_t events)
+static void card_task(void *self, uintptr_t events)
 {
-    (void)events;
     struct nlr_runtime *r = current_runtime();
     if (!r || !r->native_card || self != &r->native_card->card_worker)
         return;
     struct nlr_native_card_runtime *c = r->native_card;
+    if (!(nlr_wake_take(r->load.svc, &c->card_worker, &c->card_wake, events) & 1u)) return;
     for (;;) {
         struct nlr_native_card_ticket *next = 0;
         for (uint32_t n = 0; n < NLR_NATIVE_CARD_TICKETS; n++) {
@@ -914,8 +915,10 @@ static void card_task(void *self, uint32_t events)
                 (!next || t->sequence < next->sequence))
                 next = t;
         }
-        if (!next)
+        if (!next) {
+            nlr_wake_finish(r->load.svc, &c->card_worker, &c->card_wake);
             return;
+        }
         uint32_t queued = NLR_NATIVE_CARD_TICKET_QUEUED;
         if (!__atomic_compare_exchange_n(&next->state, &queued, NLR_NATIVE_CARD_TICKET_RUNNING,
                                          0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -940,7 +943,7 @@ static int card_task_start(struct nlr_runtime *r, struct nlr_native_card_runtime
     const struct nlr_services *svc = r->load.svc;
     /* a caller waits for its ticket with a delay that lets the card task
      * run: no delay, no card task */
-    if (!svc->worker_init || !svc->worker_start || !svc->flag_set ||
+    if (!svc->worker_init || !svc->worker_start || !nlr_worker_wake_ready(svc) ||
         (!(svc->time && svc->time->delay_ms && svc->time->clock_ms) && !svc->sleep_ms))
         return 0;
     static const char name[NLR_TASK_NAME_SIZE] = "NLRCARD";
@@ -949,6 +952,7 @@ static int card_task_start(struct nlr_runtime *r, struct nlr_native_card_runtime
     c->card_task.stack_bytes = 0x4000u;
     for (uint32_t n = 0; n < NLR_TASK_NAME_SIZE; n++)
         c->card_task.name[n] = name[n];
+    nlr_wake_init(&c->card_wake, &c->card_worker);
     svc->worker_init(&c->card_worker, card_task, 1u, &c->card_task);
     uint32_t task_id = nlr_le32(c->card_worker.opaque + NLR_WORKER_ID_OFFSET);
     uint32_t flag_id = nlr_le32(c->card_worker.opaque + NLR_WORKER_FLAG_OFFSET);
@@ -1360,6 +1364,17 @@ int32_t nlr_native_card_low_unmount_observe(const char *volume)
     return result;
 }
 
+void *nlr_native_card_menu_present_checkpoint(void);
+static void text_present_checkpoint(struct nlr_runtime *r);
+
+void *nlr_native_card_menu_present_checkpoint(void)
+{
+    struct nlr_runtime *r = nlr_runtime_find(&nlr_services, 0);
+    if (r)
+        text_present_checkpoint(r);
+    return nlr_native_card_services.menu.callee();
+}
+
 static void *menu_turn(struct nlr_runtime *r);
 
 void *nlr_native_card_menu_checkpoint(void)
@@ -1384,9 +1399,35 @@ void *nlr_native_card_menu_checkpoint(void)
     return menu_turn(r);
 }
 
+static void text_present_checkpoint(struct nlr_runtime *r)
+{
+    if (!r || !__atomic_load_n(&r->text_present_pending, __ATOMIC_ACQUIRE))
+        return;
+    const struct nlr_native_card_services *card =
+        r->load.svc ? r->load.svc->native_card : 0;
+    if (!card || !card->menu.current_window || !card->menu.loader_window ||
+        !card->menu.gui_state || !r->text_present_redraw)
+        return;
+    uint32_t active_state =
+        card->menu.gui_state_active ? card->menu.gui_state_active : 1u;
+    if (*card->menu.gui_state != active_state ||
+        card->menu.current_window() != card->menu.loader_window)
+        return;
+    if (__atomic_load_n(&r->load.state, __ATOMIC_ACQUIRE) == 0 ||
+        !r->program_pending ||
+        __atomic_load_n(&r->io.gfx_active, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&r->plat.claimed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&r->text_present_pending, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    if (__atomic_exchange_n(&r->text_present_pending, 0u, __ATOMIC_ACQ_REL))
+        (void)r->text_present_redraw(r, card->menu.loader_window);
+}
+
 static void *menu_turn(struct nlr_runtime *r)
 {
     nlr_runtime_exit_menu_checkpoint(r);
+    text_present_checkpoint(r);
 #if NLR_HAS_GRAPHICS
     nlr_graphics_runtime_checkpoint(r);
 #endif

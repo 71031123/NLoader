@@ -7,7 +7,17 @@ pub(crate) fn generate(profile: &Profile) -> String {
         return "\nconst struct nlr_native_card_services nlr_native_card_services = { 0 };\n"
             .into();
     };
-    let mut out = String::from("\n#if defined(NLR_STAGE_EXEC)\nconst struct nlr_native_card_services nlr_native_card_services = {\n");
+    let is_z6iii = profile.identity.model == "z6iii" && profile.identity.firmware == "2.00";
+    let mut out = String::from("\n#if defined(NLR_STAGE_EXEC)\n");
+    if is_z6iii {
+        writeln!(
+            out,
+            "static int32_t nlr_model_z63_open(const char *path, uint32_t flags, uint32_t mode)\n             {{\n                 int32_t (*raw)(const char *, uint32_t, uint32_t, uint32_t) = (void *)0x{:x}UL;\n                 return raw(path, flags, mode, 0u);\n             }}\n             static int32_t nlr_model_z63_stat(const char *path, void *stat_buf)\n             {{\n                 int32_t (*find_first)(void *, const char *, int32_t *) = (void *)0x{:x}UL;\n                 int32_t (*find_close)(int32_t) = (void *)0x408fc4a0UL;\n                 int32_t handle = -1;\n                 int32_t r = find_first(stat_buf, path, &handle);\n                 if (r == 0 && handle >= 0) find_close(handle);\n                 if ((uint32_t)r == 0x80001001u) return (int32_t)0x{:x}UL;\n                 return r;\n             }}",
+            card.open, card.stat, card.not_found
+        )
+        .unwrap();
+    }
+    out.push_str("const struct nlr_native_card_services nlr_native_card_services = {\n");
     for (name, value) in [
         ("claim", card.claim),
         ("submit_frame", card.submit_frame),
@@ -30,7 +40,13 @@ pub(crate) fn generate(profile: &Profile) -> String {
         ("volume_lock", card.volume_lock),
         ("volume_unlock", card.volume_unlock),
     ] {
-        writeln!(out, "    .{name} = (void *)0x{value:x}UL,").unwrap();
+        if is_z6iii && name == "open" {
+            writeln!(out, "    .open = nlr_model_z63_open,").unwrap();
+        } else if is_z6iii && name == "stat" {
+            writeln!(out, "    .stat = nlr_model_z63_stat,").unwrap();
+        } else {
+            writeln!(out, "    .{name} = (void *)0x{value:x}UL,").unwrap();
+        }
     }
     for (name, value) in [
         ("submit_wrapper", card.submit_wrapper),
@@ -128,7 +144,15 @@ pub(crate) fn generate(profile: &Profile) -> String {
                     .window_id,
             )
             .expect("validated window");
-        format!(" .dispatch = (void *)0x{:x}UL, .current_window = (void *)0x{:x}UL, .loader_window = (const void *)0x{window:x}UL, .gui_state = (const volatile uint32_t *)0x{:x}UL, .menu_press_code = 0x{:x}U,",e.dispatch,e.current_window,e.gui_state,e.menu_press_code)
+        let wake_flag_set = match card.menu.wake_flag_set {
+            Some(addr) => format!(" .wake_flag_set = (int32_t (*)(void *, uint32_t))0x{addr:x}UL,"),
+            None => String::new(),
+        };
+        let gui_state_active = match e.gui_state_active {
+            Some(v) => format!(" .gui_state_active = {v}U,"),
+            None => String::new(),
+        };
+        format!(" .dispatch = (void *)0x{:x}UL, .current_window = (void *)0x{:x}UL, .loader_window = (const void *)0x{window:x}UL, .gui_state = (const volatile uint32_t *)0x{:x}UL,{gui_state_active} .menu_press_code = 0x{:x}U,{wake_flag_set}",e.dispatch,e.current_window,e.gui_state,e.menu_press_code)
     } else {
         String::new()
     };

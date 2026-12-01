@@ -291,7 +291,14 @@ fn digest_words(hash: &str) -> Vec<u64> {
         .collect()
 }
 fn words_digest(words: &[u64]) -> String {
-    words.iter().map(|word| format!("{word:016x}")).collect()
+    {
+        use std::fmt::Write;
+        let mut output = String::new();
+        for word in words {
+            write!(&mut output, "{word:016x}").expect("writing to a String cannot fail");
+        }
+        output
+    }
 }
 
 pub fn preflight(output: &Path) -> Result<()> {
@@ -328,10 +335,10 @@ pub fn compile(
     let private = mode != BuildMode::Marker && profile.menu.private_text.is_some();
     let graphics = mode == BuildMode::Exec && profile.services.graphics.is_some();
     let bits = u64::from(native)
-        | u64::from(bitmap) << 1
-        | u64::from(paint) << 2
-        | u64::from(private) << 3
-        | u64::from(graphics) << 4;
+        | (u64::from(bitmap) << 1)
+        | (u64::from(paint) << 2)
+        | (u64::from(private) << 3)
+        | (u64::from(graphics) << 4);
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

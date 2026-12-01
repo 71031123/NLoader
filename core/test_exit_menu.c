@@ -1,4 +1,5 @@
 #include "nlr/runtime.h"
+#include "nlr/exec.h"
 #include "nlr/native_card.h"
 #include <assert.h>
 #include <string.h>
@@ -18,6 +19,7 @@ static uint32_t forwarded_physical[0x178 / 4]; /* what send_banks was given */
 static void (*callback)(void *);
 static struct nlr_native_card_services card;
 static struct nlr_exit_services exit_services;
+static struct nlr_program_services program_services;
 static uint32_t current_task_id = 5, mutate_banks;
 static int32_t task_query(uint32_t *out) { *out = current_task_id; return 0; }
 
@@ -61,8 +63,11 @@ static const struct nlr_input_services input_services = {
     .current_task = task_query,
 };
 
-void nlr_load_event(void *self, uint32_t events) { (void)self; (void)events; }
+void nlr_load_event(void *self, uintptr_t events) { (void)self; (void)events; }
 const struct nlr_task_config nlr_task_config = {.name = "NLOADER"};
+/* This input-only fixture declares no executable heap or card identity override. */
+const struct nlr_exec_services nlr_exec_services = {0};
+const struct nlr_identity nlr_identity = {"z8", "3.11"};
 static void registry(uint32_t type, uint32_t id, void **out)
 { assert(type == 0); *out = id == 5 ? &runtime : 0; }
 static void original(void *data)
@@ -92,14 +97,17 @@ static void dispatch(uint32_t event, uint8_t *out)
 { assert(gui_state == 1 && window == loader_window); dispatches++; dispatched = event; out[1] = 1; }
 
 const struct nlr_services nlr_services = {
+    .gui_mask_capable = 1,
     .registry_lookup = registry, .flag_set = flag_set,
     .exit = &exit_services, .native_card = &card,
     .input = &input_services, .platform = &platform_services,
+    .program = &program_services,
 };
 
 static void reset(void)
 {
     memset(&runtime, 0, sizeof runtime);
+    memset(&program_services, 0, sizeof program_services);
     uint8_t *w = runtime.load.worker.opaque;
     uint32_t id = 5;
     uintptr_t self = (uintptr_t)&runtime, entry = (uintptr_t)nlr_load_event;
@@ -115,6 +123,7 @@ static void reset(void)
     runtime.exit_original_input = original;
     exit_services = (struct nlr_exit_services){
         .input_callback = &callback, .bank = 1, .mask = 6,
+        .input_original = original,
         .release_mask = 2, .menu_release_code = 0x279,
         .suspend = suspend_worker, .resume = resume_worker,
         .terminate = terminate_worker, .restart = restart_worker,
@@ -370,8 +379,52 @@ static void send(uint32_t current, uint32_t previous, uint32_t changed,
     assert(!memcmp(forwarded + 12, saved + 12, sizeof input - 12 * sizeof(uint32_t)));
 }
 
+static void unsupported_exit_does_not_take_input(void)
+{
+    for (uint32_t failure = 0; failure < 5; failure++) {
+        reset();
+        struct nlr_platform_scan scan = scan_geometry;
+        if (failure == 0) exit_services.bank = 3;
+        if (failure == 1) exit_services.input_original = 0;
+        if (failure == 2) {
+            scan.banks = 4;
+            platform_services.scan = &scan;
+        }
+        if (failure == 3) {
+            scan.bank_stride = 24;
+            platform_services.scan = &scan;
+        }
+        if (failure == 4) {
+            program_services.input_slot = &callback;
+        }
+        uint32_t input[0x178 / 4] = {0};
+        uint32_t saved[0x178 / 4];
+        input[7] = 6;
+        input[17] = UINT32_C(0xdecafbad);
+        memcpy(saved, input, sizeof input);
+        nlr_runtime_exit_input(input);
+        assert(input_calls == 1 && !stops && !runtime.exit_swallow);
+        assert(!memcmp(input, saved, sizeof input));
+    }
+}
+
+static void foreign_services_do_not_intercept_input(void)
+{
+    reset();
+    struct nlr_services services = nlr_services;
+    services.wake_family = NLR_WAKE_MESSAGE;
+    runtime.load.svc = &services;
+    uint32_t input[0x178 / 4] = {0};
+    input[7] = 6;
+    nlr_runtime_exit_input(input);
+    assert(!input_calls && !stops && !runtime.exit_swallow);
+    runtime.load.svc = &nlr_services;
+}
+
 int main(void)
 {
+    unsupported_exit_does_not_take_input();
+    foreign_services_do_not_intercept_input();
     platform_carrier_reports_and_hides();
     native_list_owns_direction_keys();
     application_input();

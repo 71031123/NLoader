@@ -44,6 +44,7 @@ pub use native_card::*;
 mod native_card_validation;
 mod storage;
 pub use storage::*;
+mod heap_contract;
 mod validation;
 pub use mapping::*;
 use serde::{Deserialize, Serialize};
@@ -157,6 +158,9 @@ pub struct Memory {
     /// Reserved maximum output span, checked before invoking the compiler.
     pub link_size: Option<u64>,
     pub ram_pool: Option<AddressRange>,
+    /// Explicit writable native RAM objects not initialized by this module.
+    /// This declaration is not evidence that their allocator is ready at boot.
+    pub native_ram: Vec<AddressRange>,
     /// Coexistence budget for executed programs (M2-T2): whole execution
     /// blocks that resident extensions and running programs may hold
     /// together. A start that would exceed it is refused before any
@@ -209,6 +213,9 @@ pub struct Services {
     pub registry_lookup: Option<u64>,
     pub mem_alloc: Option<u64>,
     pub mem_free: Option<u64>,
+    /// Heap/arena manager object passed as arg 0 to `Z63HeapV1` alloc/free
+    /// (`sub_40171490(arena, bytes, &out)` / `sub_401715b8(arena, ptr)`).
+    pub mem_arena: Option<u64>,
     pub exec: ExecutionServices,
     /// Optional audited physical exit hook and native task controls.
     pub exit: Option<ExitServices>,
@@ -421,9 +428,18 @@ pub struct ExitServices {
     pub restart: u64,
     pub bodies: Vec<ExecutionBody>,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheableStrategy {
+    #[default]
+    Native,
+    Z63TranslateMairV1,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionServices {
+    pub cacheable_strategy: CacheableStrategy,
     /// Whole stock functions supporting the selected execution family.
     pub bodies: Vec<ExecutionBody>,
     /// Stock tables supporting the selected execution family.

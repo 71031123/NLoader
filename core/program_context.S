@@ -31,6 +31,55 @@
 #define __has_feature(feature) 0
 #endif
 
+#if defined(__x86_64__) && !defined(__MACH__)
+/* Host behavior tests use the same returns-twice contract on SysV AMD64.
+ * The camera still assembles the AAPCS64 path below unchanged. */
+.text
+.p2align 2
+.global nlr_program_setjmp
+.type nlr_program_setjmp, @function
+nlr_program_setjmp:
+    movq %rbx, 0(%rdi)
+    movq %rbp, 8(%rdi)
+    movq %r12, 16(%rdi)
+    movq %r13, 24(%rdi)
+    movq %r14, 32(%rdi)
+    movq %r15, 40(%rdi)
+    leaq 8(%rsp), %rax
+    movq %rax, 48(%rdi)
+    movq (%rsp), %rax
+    movq %rax, 56(%rdi)
+    xorl %eax, %eax
+    ret
+.size nlr_program_setjmp, .-nlr_program_setjmp
+.global nlr_program_longjmp
+.type nlr_program_longjmp, @function
+nlr_program_longjmp:
+#if __has_feature(address_sanitizer)
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsi, 8(%rsp)
+    call __asan_handle_no_return
+    movq 0(%rsp), %rdi
+    movq 8(%rsp), %rsi
+    addq $24, %rsp
+#endif
+    movq %rsi, %rax
+    testq %rax, %rax
+    jne 1f
+    incq %rax
+1:
+    movq 0(%rdi), %rbx
+    movq 8(%rdi), %rbp
+    movq 16(%rdi), %r12
+    movq 24(%rdi), %r13
+    movq 32(%rdi), %r14
+    movq 40(%rdi), %r15
+    movq 48(%rdi), %rsp
+    jmp *56(%rdi)
+.size nlr_program_longjmp, .-nlr_program_longjmp
+.section .note.GNU-stack,"",@progbits
+#elif defined(__aarch64__)
 .text
 .p2align 2
 .global SYM(nlr_program_setjmp)
@@ -87,4 +136,8 @@ SYM(nlr_program_longjmp):
     ret
 #ifndef __MACH__
 .size SYM(nlr_program_longjmp), .-SYM(nlr_program_longjmp)
+#endif
+
+#else
+#error Unsupported host context ABI
 #endif

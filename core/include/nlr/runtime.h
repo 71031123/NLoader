@@ -371,6 +371,10 @@ struct nlr_program_io {
 struct nlr_runtime {
     /* Must be first: worker callbacks cast the object to the load. */
     struct nlr_load load;
+    /* Once registered this root stays for the boot, including failed
+     * construction, so child-owner records always have a discoverable home. */
+    struct nlr_owner_book owners;
+    uint32_t constructing;
     /* The card directory as last read. It lives in the runtime allocation,
      * never in static storage, because XIP carries no writable data. */
     struct nlr_manifest directory;
@@ -405,6 +409,8 @@ struct nlr_runtime {
      * row. Lives in the runtime allocation because XIP carries no writable
      * data. */
     struct nlr_text_slot text;
+    uint32_t text_present_pending; /* atomic text-channel redraw request */
+    int (*text_present_redraw)(struct nlr_runtime *r, const void *window);
     struct nlr_program_record resident[NLR_RESIDENT_MAX];
     struct nlr_menu_registration menu_registration[NLR_RESIDENT_MAX];
     struct nlr_resource_clone resource_clone;
@@ -456,6 +462,8 @@ struct nlr_runtime {
     /* The details keep their status row for the rest of a visit once it is
      * shown: their window is never entered again with fewer rows. */
     uint32_t status_kept;
+    uint32_t list_scroll_saved;
+    uint32_t list_scroll; /* saved native viewport of the program list */
     uint32_t detail_fresh;  /* the details' window opens: cursor on top */
     /* The detail rows as last drawn: a row action means the row the user
      * saw, whatever the state has become since. */

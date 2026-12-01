@@ -97,7 +97,33 @@ struct nlr_exit_services {
     uint32_t release_mask;
     /* Generic native no-key event; it is never physical release evidence. */
     uint32_t menu_release_code;
+    void (*input_original)(void *);
 };
+
+/* The message a family's wake entry takes when it is a queue send rather
+ * than a bit set (services.h flag_wake). Family facts, measured from the
+ * stock send and the stock body: the kernel links the message into the
+ * flag through its first word, validates the pattern at +0x08 against the
+ * flag's maximum, and the worker body hands the message's +0x10 field to
+ * the callback. The kernel therefore writes the object and the worker
+ * reads it after the sender returned, so it must be writable, persistent
+ * memory -- core keeps one per loader, never on a caller's stack. */
+struct nlr_wake_message {
+    void *next;       /* +0x00: the flag's queue link, written by the kernel */
+    uint32_t pattern; /* +0x08: validated against the flag's maximum (>= 1) */
+    uint32_t reserved;
+    void *self;       /* +0x10: delivered to the worker callback */
+    /* Everything after the native wire prefix belongs to core. Kernel
+     * ownership is independent of the caller/ticket that requested work. */
+    void *owner;
+    uint32_t pending_events;
+    uint32_t state;
+};
+
+enum nlr_wake_family { NLR_WAKE_MASK = 0, NLR_WAKE_MESSAGE = 1 };
+_Static_assert(offsetof(struct nlr_wake_message, next) == 0, "wire next");
+_Static_assert(offsetof(struct nlr_wake_message, pattern) == 8, "wire priority");
+_Static_assert(offsetof(struct nlr_wake_message, self) == 0x10, "wire payload");
 
 /* Firmware services, injected by the per-model bindings object. Core code
  * never holds firmware addresses; every model difference lives in the
@@ -105,6 +131,8 @@ struct nlr_exit_services {
  * 0 means success, a negative file_open result means failure. */
 struct nlr_services {
     uint32_t abi;
+    enum nlr_wake_family wake_family;
+    uint32_t gui_mask_capable;
     /* Kernel storage for loader state and the program arena. Core code never
      * assumes zeroed memory; alloc must return at least 8-byte aligned
      * storage because the worker family checks object alignment. */
@@ -116,10 +144,18 @@ struct nlr_services {
      * OBJECT pointer (worker+0x38), not a registry id: both studied builds
      * keep the flag object in place inside the worker, and the stock set
      * entry consumes that pointer directly. */
-    void (*worker_init)(void *worker, void (*callback)(void *self, uint32_t events),
+    void (*worker_init)(void *worker, void (*callback)(void *self, uintptr_t events),
                         uint32_t mask, struct nlr_task_config *config);
     void (*worker_start)(void *worker);
     int32_t (*flag_set)(void *flag, uint32_t mask);
+    /* Optional, and exclusive with flag_set for the worker wake: the
+     * send that carries a message object. On such a family the set entry
+     * is a queue send (id, message), the kernel links the message into
+     * the flag, and the body hands the message's +0x10 field to the
+     * callback, so no bit mask exists to test. Core then queues the
+     * message it owns (nlr_load.wake) instead of calling flag_set, and
+     * recognises its own message where the callback would see a mask. */
+    int32_t (*flag_wake)(void *flag, struct nlr_wake_message *message);
     /* Card file access. whence 0 = set, 2 = end; out_position is absolute.
      * file_open flags/mode carry no cross-model meaning here: this core
      * passes 0,0 for a plain read, and the model adapter maps that onto the
@@ -182,6 +218,121 @@ struct nlr_services {
      * keeps the log in RAM only. */
     const char *journal_path;
 };
+
+/* A token is never reused until both the send has returned and its
+ * callback has finished. The pending bitset coalesces work while either
+ * side owns the token. Native callback entry is the receive handover;
+ * this assumption still needs target trace verification for a new family. */
+enum { NLR_WAKE_QUEUED = 1, NLR_WAKE_SENDING = 2,
+       NLR_WAKE_CONSUMING = 4, NLR_WAKE_CONSUMED = 8,
+       NLR_WAKE_UNCERTAIN = 16 };
+static inline int nlr_worker_wake_ready(const struct nlr_services *s)
+{
+    return s && ((s->wake_family == NLR_WAKE_MASK && s->flag_set) ||
+                 (s->wake_family == NLR_WAKE_MESSAGE && s->flag_wake));
+}
+static inline void nlr_wake_init(struct nlr_wake_message *t, void *owner)
+{
+    for (size_t n = 0; n < sizeof *t; n++) ((uint8_t *)t)[n] = 0;
+    t->owner = owner;
+    t->self = t;
+    t->pattern = 2;
+}
+static inline int nlr_worker_wake(const struct nlr_services *s, void *worker,
+                                 struct nlr_wake_message *t, uint32_t events)
+{
+    if (!nlr_worker_wake_ready(s) || !worker || !t || t->owner != worker)
+        return NLR_NOT_READY;
+    if (s->wake_family == NLR_WAKE_MASK)
+        return events ? s->flag_set((uint8_t *)worker + NLR_WORKER_FLAG_OFFSET,
+                                    events) : NLR_OK;
+    if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) & NLR_WAKE_UNCERTAIN)
+        return NLR_PARTIAL;
+    __atomic_fetch_or(&t->pending_events, events, __ATOMIC_ACQ_REL);
+    for (;;) {
+        if (!__atomic_load_n(&t->pending_events, __ATOMIC_ACQUIRE)) return NLR_OK;
+        uint32_t idle = 0;
+        if (!__atomic_compare_exchange_n(&t->state, &idle,
+                NLR_WAKE_QUEUED | NLR_WAKE_SENDING, 0,
+                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return idle & NLR_WAKE_UNCERTAIN ? NLR_PARTIAL : NLR_OK;
+        int result = s->flag_wake((uint8_t *)worker + NLR_WORKER_FLAG_OFFSET, t);
+        if (result != NLR_OK) {
+            /* Error does not prove that a native queue never took it. */
+            __atomic_fetch_or(&t->state, NLR_WAKE_UNCERTAIN, __ATOMIC_RELEASE);
+            return NLR_IO;
+        }
+        uint32_t before = __atomic_fetch_and(&t->state, ~NLR_WAKE_SENDING,
+                                              __ATOMIC_ACQ_REL);
+        if (before != (NLR_WAKE_SENDING | NLR_WAKE_CONSUMED)) return NLR_OK;
+        uint32_t consumed = NLR_WAKE_CONSUMED;
+        if (!__atomic_compare_exchange_n(&t->state, &consumed, 0, 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return NLR_OK;
+        /* A synchronous callback may have queued more work before send
+         * returned. Only now can that work reuse this same native node. */
+    }
+}
+static inline uint32_t nlr_wake_take(const struct nlr_services *s, void *worker,
+                                   struct nlr_wake_message *t, uintptr_t event)
+{
+    if (!s || !t || t->owner != worker) return 0;
+    if (s->wake_family == NLR_WAKE_MASK)
+        return event <= UINT32_MAX ? (uint32_t)event : 0;
+    if (s->wake_family != NLR_WAKE_MESSAGE || event != (uintptr_t)t) return 0;
+    uint32_t state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!(state & NLR_WAKE_QUEUED) || (state & NLR_WAKE_UNCERTAIN)) return 0;
+        uint32_t next = (state & ~NLR_WAKE_QUEUED) | NLR_WAKE_CONSUMING;
+        if (__atomic_compare_exchange_n(&t->state, &state, next, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return __atomic_exchange_n(&t->pending_events, 0, __ATOMIC_ACQ_REL);
+    }
+}
+static inline void nlr_wake_finish(const struct nlr_services *s, void *worker,
+                                  struct nlr_wake_message *t)
+{
+    if (!s || s->wake_family != NLR_WAKE_MESSAGE || !t ||
+        !worker || t->owner != worker) return;
+    uint32_t state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!(state & NLR_WAKE_CONSUMING)) return;
+        uint32_t next = (state & ~NLR_WAKE_CONSUMING) | NLR_WAKE_CONSUMED;
+        if (!__atomic_compare_exchange_n(&t->state, &state, next, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        if (next == NLR_WAKE_CONSUMED) {
+            uint32_t consumed = NLR_WAKE_CONSUMED;
+            if (__atomic_compare_exchange_n(&t->state, &consumed, 0, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                (void)nlr_worker_wake(s, worker, t, 0);
+        }
+        return;
+    }
+}
+
+/* Allocation records are reserved before calling the allocator. A failed
+ * release keeps its original request in UNCERTAIN and closes the book to
+ * further allocation. Books live in a registry-discoverable boot owner. */
+#define NLR_OWNER_SLOTS 64u
+enum { NLR_OWNER_EMPTY, NLR_OWNER_RESERVED, NLR_OWNER_LIVE, NLR_OWNER_UNCERTAIN, NLR_OWNER_RELEASING };
+struct nlr_owner_slot {
+    void *request;
+    uint32_t bytes;
+    uint32_t state;
+    int32_t result;
+    int32_t (*allocator)(uint32_t, void **);
+    int32_t (*releaser)(void *);
+};
+struct nlr_owner_book {
+    uint32_t halted;
+    struct nlr_owner_slot slots[NLR_OWNER_SLOTS];
+};
+struct nlr_owner_book *nlr_owner_book_find(const struct nlr_services *services);
+int nlr_owner_release(struct nlr_owner_book *book,
+                       int32_t (*release)(void *), void *request);
+int nlr_release_owned(const struct nlr_services *services, void *request);
+void *nlr_alloc_whole_book(const struct nlr_services *services,
+                            struct nlr_owner_book *book, uint32_t bytes);
 
 /* The one way core takes a block from the camera's heap (core/exec.c):
  * granted whole where the model's heap books can be read (the executor's

@@ -133,6 +133,8 @@ impl MenuSpec {
 /// slot) and the row's label, flags and item id.
 #[derive(Clone, Debug)]
 pub struct OwnPageSpec {
+    /// Explicit UI family; title encoding is not a family discriminator.
+    pub ui_family: nloader_profile::UiFamily,
     pub window_id: u32,
     /// File offsets of the two all-zero window-table holes this page takes.
     pub window_record_offset: u64,
@@ -170,6 +172,7 @@ pub struct OwnPageSpec {
     pub row_hide: u64,
     pub page_refresh: u64,
     pub selected_offset: u32,
+    pub scroll_offset: u32,
     pub viewport_bottom: Option<u16>,
     /// From load-only on, OK on the row runs NLoader's row action: the row
     /// gets a clone of `row_event_table` whose open records call it and
@@ -328,6 +331,10 @@ impl MenuSpec {
                         value.ok_or_else(|| Error::Object(format!("{field} is not declared")))
                     };
                     Some(OwnPageSpec {
+                        ui_family: profile
+                            .abi
+                            .ui
+                            .ok_or_else(|| Error::Object("abi.ui is not declared".into()))?,
                         footer_handler,
                         widget_find: required(profile.ui.widget_find, "ui.widget_find")?,
                         text_store: required(profile.ui.text_store, "ui.text_store")?,
@@ -381,6 +388,7 @@ impl MenuSpec {
                         selected_offset: page.selected_offset.ok_or_else(|| {
                             Error::Object("menu.page.selected_offset is not declared".into())
                         })?,
+                        scroll_offset: page.scroll_offset.unwrap_or(0),
                         viewport_bottom: page.viewport_bottom,
                         row_action,
                         row_words: page.row_words.clone(),
@@ -553,6 +561,7 @@ pub struct OwnPageTable {
     pub row_slots: Vec<u32>,
     pub row_hide: u64,
     pub selected_offset: u32,
+    pub scroll_offset: u32,
     pub container_offset: u32,
     pub widget_find: u64,
     pub text_store: u64,
@@ -880,6 +889,7 @@ pub fn build_menu_data(spec: &MenuSpec, payload: &[u8]) -> Result<MenuData, Erro
                 },
                 row_hide: page.row_hide,
                 selected_offset: page.selected_offset,
+                scroll_offset: page.scroll_offset,
                 container_offset: page.container_offset,
                 widget_find: page.widget_find,
                 text_store: page.text_store,
@@ -1154,6 +1164,7 @@ pub fn render_menu_source(data: &MenuData) -> String {
              \x20   .row_count = {row_count},\n\
              \x20   .row_slots = nlr_page_row_slots,\n\
              \x20   .selected_offset = {selected_offset},\n\
+             \x20   .scroll_offset = {scroll_offset},\n\
              \x20   .row_hide = (void (*)(void *, uint32_t, uint32_t)){row_hide:#x},\n\
              \x20   .reenter_next = {reenter_next:#x},\n\
              \x20   .page_refresh = (void (*)(void *)){page_refresh:#x},\n\
@@ -1234,6 +1245,7 @@ pub fn render_menu_source(data: &MenuData) -> String {
             table.widget_show,
             row_count = table.row_slots.len(),
             selected_offset = table.selected_offset,
+            scroll_offset = table.scroll_offset,
             row_hide = table.row_hide,
             reenter_next = table.reenter_next,
             page_refresh = table.page_refresh,
@@ -1471,6 +1483,14 @@ pub fn own_page_item(
     Ok(items)
 }
 
+/// These two transformations share one audited policy. A style attached to
+/// a different window or UI family never authorizes removing content boxes.
+fn z63_confirmation_list_style(page: &OwnPageSpec) -> bool {
+    page.ui_family == nloader_profile::UiFamily::Z63MenuV1
+        && page.template_window == 0x31d
+        && page.style_page_offset.is_some()
+}
+
 /// The page's title bar: the template's element list cloned through its
 /// terminator, with the one string element (the title) switched to the
 /// runtime-text element type reading the title's own slot. Both types read
@@ -1504,6 +1524,11 @@ pub fn own_page_elements(
                 .try_into()
                 .expect("4 bytes"),
         );
+        // DSH-80: the template's kind-2 / kind-8 content boxes belong to the
+        // 0x31D confirmation layout; a list page must not paint them.
+        if z63_confirmation_list_style(page) && (kind == 2 || kind == 8) {
+            continue;
+        }
         if kind == nloader_profile::MENU_ELEMENT_STRING {
             titles += 1;
             // Native title constructor clamps labels to stock slots; bind the
@@ -1789,6 +1814,12 @@ pub fn own_page_record_patch(
             .copy_from_slice(&style[PAGE_FLAGS_OFFSET..PAGE_FLAGS_OFFSET + 4]);
         new[PAGE_LAYOUT_OFFSET..PAGE_LAYOUT_OFFSET + 8]
             .copy_from_slice(&style[PAGE_LAYOUT_OFFSET..PAGE_LAYOUT_OFFSET + 8]);
+        // Only this audited confirmation-to-list conversion takes the
+        // style rectangles and tail; other families retain their template.
+        if z63_confirmation_list_style(page) {
+            new[0x22..0x34].copy_from_slice(&style[0x22..0x34]);
+            new[0x48..0x50].copy_from_slice(&style[0x48..0x50]);
+        }
     }
     new[PAGE_ELEMENT_OFFSET..PAGE_ELEMENT_OFFSET + 8].copy_from_slice(&elements_va.to_le_bytes());
     new[PAGE_ITEMS_OFFSET..PAGE_ITEMS_OFFSET + 8].copy_from_slice(&items_va.to_le_bytes());
@@ -1798,12 +1829,18 @@ pub fn own_page_record_patch(
     if let Some(bottom) = page.viewport_bottom {
         if ![424, 480].contains(&bottom)
             || [0x28, 0x30].iter().any(|offset| {
-                u16::from_le_bytes(template[*offset..*offset + 2].try_into().expect("2 bytes"))
-                    != 424
+                let actual =
+                    u16::from_le_bytes(new[*offset..*offset + 2].try_into().expect("2 bytes"));
+                if z63_confirmation_list_style(page) {
+                    actual != 480
+                } else {
+                    actual != 424
+                }
             })
         {
             return Err(Error::Object(
-                "viewport change requires the stock 424px bottom in both rectangles".into(),
+                "viewport change requires both bottoms from the selected audited rectangle source"
+                    .into(),
             ));
         }
         for offset in [0x28, 0x30] {

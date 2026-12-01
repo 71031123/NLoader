@@ -44,15 +44,28 @@ fn materializes(bytes: &[u8], offset: usize, register: u32, value: u64) -> bool 
     })
 }
 
+fn expected_input_bodies(profile: &Profile) -> &'static [(&'static str, u32)] {
+    if profile.identity.model == "z6iii" && profile.identity.firmware == "2.00" {
+        &[
+            ("input_decoder", 1708),
+            ("input_bank", 28),
+            ("input_worker", 2112),
+            ("input_register", 44),
+            ("current_task", 132),
+        ]
+    } else {
+        INPUT_BODIES
+    }
+}
+
 pub fn validate_input(profile: &Profile, input: &InputServices, report: &mut ValidationReport) {
-    if profile.identity.model != "Z8"
-        || profile.identity.firmware != "3.11"
-        || input.reserved != [0, 0xc000, 0]
-    {
+    let is_z8 = profile.identity.model == "Z8" && profile.identity.firmware == "3.11";
+    let is_z6iii = profile.identity.model == "z6iii" && profile.identity.firmware == "2.00";
+    if (!is_z8 && !is_z6iii) || input.reserved != [0, 0xc000, 0] {
         issue(
             report,
             "services.input",
-            "only the verified Z8 C3.11 banks and reserved MENU/DELETE controls are supported",
+            "only the verified Z8 C3.11 or Z6III 2.00 banks and reserved MENU/DELETE controls are supported",
         );
     }
     if !profile.services.exit.as_ref().is_some_and(|exit| {
@@ -119,7 +132,7 @@ pub fn validate_input(profile: &Profile, input: &InputServices, report: &mut Val
     for body in &input.bodies {
         if !names.insert(body.name.as_str())
             || !valid_hash(&body.sha256)
-            || INPUT_BODIES
+            || expected_input_bodies(profile)
                 .iter()
                 .find(|(name, _)| *name == body.name)
                 .is_none_or(|(_, bytes)| *bytes != body.length)
@@ -149,7 +162,7 @@ pub fn validate_input(profile: &Profile, input: &InputServices, report: &mut Val
             );
         }
     }
-    for (name, _) in INPUT_BODIES {
+    for (name, _) in expected_input_bodies(profile) {
         if !names.contains(name) {
             issue(
                 report,
@@ -263,7 +276,30 @@ pub fn validate_input_bytes(
         0xb900100a,
         0xd65f03c0,
     ];
-    if !body("current_task").is_some_and(|b| {
+    let is_z6iii = profile.identity.model == "z6iii" && profile.identity.firmware == "2.00";
+    if is_z6iii {
+        if !body("current_task").is_some_and(|b| {
+            [
+                (0x00, 0xd53b4228),
+                (0x10, 0xd538d089),
+                (0x14, 0xb9405129),
+                (0x4c, 0xd538d089),
+                (0x64, 0xb9000009),
+                (0x68, 0x2a1f03e0),
+                (0x78, 0xd65f03c0),
+                (0x7c, 0x12800300),
+                (0x80, 0xd65f03c0),
+            ]
+            .iter()
+            .all(|(offset, value)| word(b, *offset) == Some(*value))
+        }) {
+            issue(
+                report,
+                "services.input.bodies.current_task",
+                "current task query must write its output and preserve native failure",
+            );
+        }
+    } else if !body("current_task").is_some_and(|b| {
         [
             (0x00, 0xd53b4228),
             (0x10, 0xd538d089),
@@ -299,33 +335,64 @@ pub fn validate_input_bytes(
     }
     let worker_address = input.entry("input_worker").unwrap_or(0);
     let bank_address = input.entry("input_bank").unwrap_or(0);
-    if !body("input_worker").is_some_and(|b| {
-        word(b, 0x44) == Some(0x91002280)
-            && word(b, 0x58) == Some(0x91007280)
-            && word(b, 0x6c) == Some(0x9100c280)
-            && [0x50, 0x64, 0x78]
-                .iter()
-                .all(|offset| branch(b, *offset, worker_address, bank_address))
-            && materializes(b, 0x61c, 8, input.callback_slot)
-            && word(b, 0x65c) == Some(0xaa1403e0)
-            && word(b, 0x668) == Some(0xd63f0100)
-    }) {
-        issue(
-            report,
-            "services.input.bodies.input_worker",
-            "original three-bank layout and callback handoff differ",
-        );
-    }
-    if !body("input_decoder").is_some_and(|b| {
-        word(b, 0) == Some(0xd102c3ff)
-            && word(b, 0x63c) == Some(0x29017ea8)
-            && word(b, 0x73c) == Some(0x290022ab)
-            && word(b, 0x778) == Some(0xd65f03c0)
-    }) {
-        issue(
-            report,
-            "services.input.bodies.input_decoder",
-            "original report decoder bank outputs differ",
-        );
+    if is_z6iii {
+        if !body("input_worker").is_some_and(|b| {
+            word(b, 0x54) == Some(0x910052c0)
+                && word(b, 0x68) == Some(0x9100a2c0)
+                && word(b, 0x7c) == Some(0x9100f2c0)
+                && [0x4c, 0x60, 0x74, 0x88]
+                    .iter()
+                    .all(|offset| branch(b, *offset, worker_address, bank_address))
+                && materializes(b, 0x6d8, 8, input.callback_slot)
+                && word(b, 0x730) == Some(0xd63f0100)
+        }) {
+            issue(
+                report,
+                "services.input.bodies.input_worker",
+                "original three-bank layout and callback handoff differ",
+            );
+        }
+        if !body("input_decoder").is_some_and(|b| {
+            word(b, 0) == Some(0xd10303ff)
+                && word(b, 0x69c) == Some(0x3900017f)
+                && word(b, 0x6a0) == Some(0xf900010b)
+                && word(b, 0x6a8) == Some(0xd65f03c0)
+        }) {
+            issue(
+                report,
+                "services.input.bodies.input_decoder",
+                "original report decoder bank outputs differ",
+            );
+        }
+    } else {
+        if !body("input_worker").is_some_and(|b| {
+            word(b, 0x44) == Some(0x91002280)
+                && word(b, 0x58) == Some(0x91007280)
+                && word(b, 0x6c) == Some(0x9100c280)
+                && [0x50, 0x64, 0x78]
+                    .iter()
+                    .all(|offset| branch(b, *offset, worker_address, bank_address))
+                && materializes(b, 0x61c, 8, input.callback_slot)
+                && word(b, 0x65c) == Some(0xaa1403e0)
+                && word(b, 0x668) == Some(0xd63f0100)
+        }) {
+            issue(
+                report,
+                "services.input.bodies.input_worker",
+                "original three-bank layout and callback handoff differ",
+            );
+        }
+        if !body("input_decoder").is_some_and(|b| {
+            word(b, 0) == Some(0xd102c3ff)
+                && word(b, 0x63c) == Some(0x29017ea8)
+                && word(b, 0x73c) == Some(0x290022ab)
+                && word(b, 0x778) == Some(0xd65f03c0)
+        }) {
+            issue(
+                report,
+                "services.input.bodies.input_decoder",
+                "original report decoder bank outputs differ",
+            );
+        }
     }
 }

@@ -14,6 +14,38 @@
 #define SYM(name) name
 #endif
 
+#if defined(__x86_64__) && !defined(__MACH__)
+/* Native host behavior checks use the equivalent SysV integer-register
+ * boundary. The camera's AAPCS64 implementation below is unchanged. */
+.text
+.p2align 2
+.global nlr_menu_prefill_trampoline
+.type nlr_menu_prefill_trampoline, @function
+nlr_menu_prefill_trampoline:
+    subq $72, %rsp
+    movq %rax, 0(%rsp)
+    movq %rdi, 8(%rsp)
+    movq %rsi, 16(%rsp)
+    movq %rdx, 24(%rsp)
+    movq %rcx, 32(%rsp)
+    movq %r8, 40(%rsp)
+    movq %r9, 48(%rsp)
+    movq %r10, 56(%rsp)
+    call nlr_menu_prefill_body
+    movq 0(%rsp), %rax
+    movq 8(%rsp), %rdi
+    movq 16(%rsp), %rsi
+    movq 24(%rsp), %rdx
+    movq 32(%rsp), %rcx
+    movq 40(%rsp), %r8
+    movq 48(%rsp), %r9
+    movq 56(%rsp), %r10
+    movq nlr_menu_prefill+0x48(%rip), %r11
+    addq $72, %rsp
+    jmp *%r11
+.size nlr_menu_prefill_trampoline, .-nlr_menu_prefill_trampoline
+.section .note.GNU-stack,"",@progbits
+#elif defined(__aarch64__)
 .text
 .p2align 2
 .global SYM(nlr_menu_prefill_trampoline)
@@ -59,4 +91,8 @@ SYM(nlr_menu_prefill_trampoline):
     br x17
 #ifndef __MACH__
 .size SYM(nlr_menu_prefill_trampoline), .-SYM(nlr_menu_prefill_trampoline)
+#endif
+
+#else
+#error Unsupported prefill trampoline host ABI
 #endif

@@ -3,8 +3,8 @@
 //! those functions, native contexts and tables to the services being called.
 use crate::validation::{hash_matches, valid_hash};
 use crate::{
-    sha256, BuildMode, ExecutionBody, ExecutionTable, IssueKind, MmuFamily, Profile,
-    ValidationReport,
+    sha256, BuildMode, CacheableStrategy, ExecutionBody, ExecutionTable, IssueKind, MmuFamily,
+    Profile, ValidationReport,
 };
 use std::collections::BTreeSet;
 
@@ -20,12 +20,13 @@ const REQUIRED_BODIES_Z63: &[(&str, u32)] = &[
     ("protect", 92),
     ("translate", 108),
     ("icache_wrapper", 32),
-    ("dcache_clean", 28),
+    ("dcache_clean", 32),
+    ("dcache_clean_body", 204),
     ("leaf_modify", 212),
     ("query_body", 172),
     ("protect_body", 500),
     ("cacheable", 76),
-    ("icache_body", 136),
+    ("icache_body", 84),
     ("table_walk", 280),
     ("worker_affinity", 276),
 ];
@@ -98,6 +99,14 @@ impl Profile {
 
     fn validate_block_execution(&self, report: &mut ValidationReport) {
         let e = &self.services.exec;
+        let derived = e.cacheable_strategy == CacheableStrategy::Z63TranslateMairV1;
+        if derived && self.abi.mmu != Some(MmuFamily::Z63BlockV1) {
+            report.add(
+                "services.exec.cacheable_strategy",
+                IssueKind::Unsupported,
+                "z63_translate_mair_v1 requires z63_block_v1",
+            );
+        }
         if let Some(bytes) = report.require("services.exec.region_bytes", e.region_bytes) {
             if bytes != 0x200000 {
                 report.add(
@@ -141,6 +150,9 @@ impl Profile {
             ("cacheable", e.cacheable, "cacheable"),
             ("tlb_sync", e.tlb_sync, "tlb_sync"),
         ] {
+            if derived && name == "cacheable" {
+                continue;
+            }
             let field = format!("services.exec.{name}");
             if let Some(address) = report.require(&field, value) {
                 self.require_body_address(body, address, &field, report);
@@ -154,12 +166,35 @@ impl Profile {
                 );
             }
         }
+        let z63 = self.abi.mmu == Some(MmuFamily::Z63BlockV1);
+        if z63 {
+            if let Some(address) =
+                report.require("services.dcache_clean", self.services.dcache_clean)
+            {
+                self.require_body_address("dcache_clean", address, "services.dcache_clean", report);
+                if [self.services.dcache_inv_pre, self.services.dcache_inv_post]
+                    .contains(&Some(address))
+                {
+                    report.add(
+                        "services.dcache_clean",
+                        IssueKind::Conflict,
+                        "z63 CVAC clean and IVAC read maintenance must have separate entries",
+                    );
+                }
+            }
+            if !self.service_fingerprints.contains_key("dcache_clean") {
+                report.add(
+                    "service_fingerprints.dcache_clean",
+                    IssueKind::Missing,
+                    "z63 execution needs an independent CVAC wrapper fingerprint",
+                );
+            }
+        } else if let Some(address) =
+            report.require("services.dcache_inv_post", self.services.dcache_inv_post)
+        {
+            self.require_body_address("dcache_clean", address, "services.dcache_inv_post", report);
+        }
         for (name, value, body) in [
-            (
-                "dcache_inv_post",
-                self.services.dcache_inv_post,
-                "dcache_clean",
-            ),
             ("mem_alloc", self.services.mem_alloc, "heap_alloc"),
             ("mem_free", self.services.mem_free, "heap_free"),
         ] {
@@ -204,6 +239,19 @@ impl Profile {
                     "unknown or duplicate execution body",
                 );
             }
+            if z63
+                && matches!(
+                    body.name.as_str(),
+                    "icache_body" | "dcache_clean" | "dcache_clean_body"
+                )
+                && known.is_some_and(|length| body.length != length)
+            {
+                report.add(
+                    &field,
+                    IssueKind::Invalid,
+                    "z63 cache evidence must use the exact complete function span",
+                );
+            }
             if known.is_some_and(|length| body.length < length) {
                 report.add(
                     &field,
@@ -233,6 +281,9 @@ impl Profile {
             }
         }
         for (name, _) in self.required_bodies() {
+            if derived && *name == "cacheable" {
+                continue;
+            }
             if !names.contains(name) {
                 report.add(
                     format!("services.exec.bodies.{name}"),
@@ -623,7 +674,63 @@ impl Profile {
                 }
             }
         }
+        if z63 {
+            self.validate_z63_cache_bytes(module, report);
+        }
         self.validate_memalign_bytes(module, report);
+    }
+
+    fn validate_z63_cache_bytes(&self, module: &[u8], report: &mut ValidationReport) {
+        let body_bytes = |name| {
+            self.execution_body(name)
+                .and_then(|b| self.execution_slice(module, b.address, b.length as usize))
+        };
+        let word = |bytes: &[u8], at: usize| {
+            bytes
+                .get(at..at + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+        };
+        if let (Some(wrapper), Some(body)) = (
+            self.execution_body("dcache_clean"),
+            self.execution_body("dcache_clean_body"),
+        ) {
+            let bytes = body_bytes("dcache_clean");
+            if !bytes.is_some_and(|bytes| {
+                branches_to(bytes, wrapper.address, body.address)
+                    && decode_wide_address(bytes, 8, [0, 8, 16, 20])
+                        == self.services.exec.cache_manager
+            }) {
+                report.add(
+                    "services.exec.bodies.dcache_clean",
+                    IssueKind::Conflict,
+                    "z63 clean wrapper must pass the cache manager and branch to its CVAC body",
+                );
+            }
+        }
+        if let Some(bytes) = body_bytes("dcache_clean_body") {
+            // DC CVAC,x3 writes back; DC IVAC,x3 (0xd5087623) discards.
+            if word(bytes, 0x4c) != Some(0xd50b7a23) || word(bytes, 200) != Some(0xd65f03c0) {
+                report.add(
+                    "services.exec.bodies.dcache_clean_body",
+                    IssueKind::Conflict,
+                    "z63 clean body must carry DC CVAC and its own final RET",
+                );
+            }
+        }
+        if let Some(bytes) = body_bytes("icache_body") {
+            if word(bytes, 0x38) != Some(0xd50b7529)
+                || word(bytes, 0x48) != Some(0xd5033f9f)
+                || word(bytes, 0x4c) != Some(0xd5033fdf)
+                || word(bytes, 0x50) != Some(0xd65f03c0)
+            {
+                report.add(
+                    "services.exec.bodies.icache_body",
+                    IssueKind::Conflict,
+                    "z63 I-cache body must end at 84 bytes with IVAU/DSB/ISB/RET",
+                );
+            }
+        }
     }
 
     /// The aligned entry works on the heap the loader's blocks come from and
@@ -751,7 +858,7 @@ mod tests {
             write_word(
                 module,
                 start + slot,
-                opcode | (half as u32) << 21 | immediate << 5 | register,
+                opcode | ((half as u32) << 21) | (immediate << 5) | register,
             );
         }
     }
@@ -874,6 +981,42 @@ mod tests {
         }
         (p, module)
     }
+    #[test]
+    fn derived_z63_requires_translation_but_not_native_cacheable_evidence() {
+        let mut profile = Profile::default();
+        profile.abi.mmu = Some(MmuFamily::Z63BlockV1);
+        let mut native = ValidationReport::default();
+        profile.validate_execution(BuildMode::Exec, &mut native);
+        for field in [
+            "services.exec.cacheable",
+            "service_fingerprints.exec.cacheable",
+            "services.exec.bodies.cacheable",
+        ] {
+            assert!(
+                native.issues.iter().any(|issue| issue.field == field),
+                "{field}"
+            );
+        }
+        profile.services.exec.cacheable_strategy = CacheableStrategy::Z63TranslateMairV1;
+        let mut derived = ValidationReport::default();
+        profile.validate_execution(BuildMode::Exec, &mut derived);
+        assert!(!derived
+            .issues
+            .iter()
+            .any(|issue| issue.field.contains("cacheable")));
+        assert!(derived
+            .issues
+            .iter()
+            .any(|issue| issue.field == "services.exec.mmu_translate"));
+        profile.abi.mmu = Some(MmuFamily::Z8BlockV1);
+        let mut wrong_family = ValidationReport::default();
+        profile.validate_execution(BuildMode::Exec, &mut wrong_family);
+        assert!(wrong_family
+            .issues
+            .iter()
+            .any(|issue| issue.field == "services.exec.cacheable_strategy"));
+    }
+
     #[test]
     fn synthetic_addresses_satisfy_the_family_and_all_stock_relationships() {
         let (p, module) = fixture();
@@ -1069,5 +1212,73 @@ mod tests {
         p.validate_execution(BuildMode::Exec, &mut report);
         p.validate_execution_bytes(BuildMode::Exec, &module, &mut report);
         assert!(!report.is_valid());
+    }
+    #[test]
+    fn z63_cache_contracts_are_separate_exact_spans_without_changing_z8() {
+        let mut p = Profile::default();
+        p.abi.mmu = Some(MmuFamily::Z63BlockV1);
+        assert_eq!(p.known_body("icache_body"), Some(84));
+        assert_eq!(p.known_body("dcache_clean"), Some(32));
+        assert_eq!(p.known_body("dcache_clean_body"), Some(204));
+        p.abi.mmu = Some(MmuFamily::Z8BlockV1);
+        assert_eq!(p.known_body("icache_body"), Some(136));
+        assert_eq!(p.known_body("dcache_clean"), Some(128));
+        assert_eq!(p.known_body("dcache_clean_body"), None);
+    }
+    #[test]
+    fn z63_cache_wrapper_targets_cvac_and_icache_has_own_ret() {
+        let mut p = Profile::default();
+        p.abi.mmu = Some(MmuFamily::Z63BlockV1);
+        p.memory.module_size = Some(0x1000);
+        p.memory.xip_base = Some(0x10000);
+        p.memory.segments = vec![MemorySegment {
+            file_offset: 0,
+            runtime_start: 0x10000,
+            size: 0x1000,
+            kind: MemorySegmentKind::Xip,
+        }];
+        p.services.exec.cache_manager = Some(0x20000);
+        for (name, address, length) in [
+            ("dcache_clean", 0x10000, 32),
+            ("dcache_clean_body", 0x10100, 204),
+            ("icache_body", 0x10200, 84),
+        ] {
+            p.services.exec.bodies.push(ExecutionBody {
+                name: name.into(),
+                address,
+                length,
+                sha256: String::new(),
+            });
+        }
+        let mut module = vec![0; 0x1000];
+        write_pointer(&mut module, 0, 8, [0, 8, 16, 20], 0x20000);
+        write_word(&mut module, 28, 0x14000000 | ((0x10100 - 0x1001c) / 4));
+        write_word(&mut module, 0x14c, 0xd50b7a23);
+        write_word(&mut module, 0x1c8, 0xd65f03c0);
+        for (at, w) in [
+            (0x238, 0xd50b7529),
+            (0x248, 0xd5033f9f),
+            (0x24c, 0xd5033fdf),
+            (0x250, 0xd65f03c0),
+        ] {
+            write_word(&mut module, at, w);
+        }
+        let mut report = ValidationReport::default();
+        p.validate_z63_cache_bytes(&module, &mut report);
+        assert!(report.is_valid(), "{report:?}");
+        for (at, word, field) in [
+            (28, 0x14000000, "dcache_clean"),
+            (0x14c, 0xd5087623, "dcache_clean_body"),
+            (0x250, 0xd503201f, "icache_body"),
+        ] {
+            let mut bad = module.clone();
+            write_word(&mut bad, at, word);
+            let mut r = ValidationReport::default();
+            p.validate_z63_cache_bytes(&bad, &mut r);
+            assert!(
+                r.issues.iter().any(|i| i.field.ends_with(field)),
+                "{field}: {r:?}"
+            );
+        }
     }
 }

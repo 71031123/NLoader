@@ -103,10 +103,10 @@ int nlr_private_text_pool_prepare(struct nlr_runtime *r,
     if (!r || !svc || !svc->release || r->private_text ||
         !nlr_private_text_services_ready() || !gui_owner())
         return NLR_NOT_READY;
-    void *memory = nlr_alloc_whole(svc, sizeof(struct nlr_private_text_pool));
+    void *memory = nlr_alloc_whole_book(svc, &r->owners, sizeof(struct nlr_private_text_pool));
     if (!memory || ((uintptr_t)memory & 7u)) {
         if (memory)
-            svc->release(memory);
+            if (nlr_owner_release(&r->owners, svc->release, memory) != NLR_OK) return NLR_EXEC_RESTORE;
         return NLR_NOT_READY;
     }
     struct nlr_private_text_pool *pool = memory;
@@ -120,8 +120,7 @@ int nlr_private_text_pool_prepare(struct nlr_runtime *r,
         nlr_private_text_services.ascii_copy(initial_text(index), index,
             initial_style(index), pool->descriptors);
         if (!descriptor_valid(pool, index)) {
-            svc->release(pool);
-            return NLR_NOT_READY;
+            return nlr_owner_release(&r->owners, svc->release, pool) == NLR_OK ? NLR_NOT_READY : NLR_EXEC_RESTORE;
         }
     }
     /* The runtime owns even an unpublished/partial pool. Getter cannot use

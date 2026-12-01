@@ -149,6 +149,10 @@ void nlr_exec_resident_recheck(const struct nlr_exec_services *services);
  * spill), taken with the caller's own allocate/release under the regions'
  * grant discipline, read from `books` (core/exec.c). 0 when the block
  * cannot be had whole. */
+void *nlr_exec_grant_alloc_owned(const struct nlr_exec_services *books,
+                                  struct nlr_owner_book *book,
+                                  int32_t (*allocate)(uint32_t, void **),
+                                  int32_t (*release)(void *), uint32_t bytes);
 void *nlr_exec_grant_alloc(const struct nlr_exec_services *books,
                            int32_t (*allocate)(uint32_t bytes, void **out),
                            int32_t (*release)(void *allocation),
@@ -158,6 +162,7 @@ void *nlr_exec_grant_alloc(const struct nlr_exec_services *books,
  * after an attempt must not be freed or reused by the caller: cleanup did
  * not establish safe ownership/permissions. Such a state rejects retries. */
 struct nlr_probe_state {
+    struct nlr_owner_book owners;
     void *allocation;
     uint8_t *page;
     uint64_t challenge;
@@ -221,6 +226,7 @@ struct nlr_program_segments {
  * and remains reusable. jump_armed is set only around the foreground entry
  * call: api.c's exit wrapper longjmps through the context below. */
 struct nlr_program_state {
+    struct nlr_owner_book owners;
     /* One original allocation owns both complete execution regions. When
      * data exists, data_allocation aliases code_allocation; it is never
      * released separately. The aligned regions still have independent

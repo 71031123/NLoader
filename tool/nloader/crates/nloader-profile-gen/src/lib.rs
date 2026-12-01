@@ -508,6 +508,7 @@ mod tests {
         profile.checks.package_sha256 = Some(nloader_profile::sha256(b"synthetic package"));
         profile.checks.module_sha256 = Some(nloader_profile::sha256(&[0; 512]));
         profile.memory = Memory {
+            native_ram: Vec::new(),
             xip_base: Some(4096),
             module_size: Some(512),
             segments: vec![MemorySegment {

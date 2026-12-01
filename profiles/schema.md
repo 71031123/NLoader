@@ -327,3 +327,39 @@ hook（程序输入槽，或 `services.exit` 的回调，回调槽须已由原�
 `family = "z8_text_native_bitmap_probe_v1"` 使用另一条原厂位图转换链。`native_bitmap` 显式声明转换、绘制、目标设置/恢复和源格式、目标格式、混合方式四张表；每段原函数、原调用及实际表值均须独立核对。旧入口的检查不放宽，也不接受将两条链的记录混用。表里的格式枚举不直接当作 GPU 格式或像素显示证明，实际命令和画面另行验收。
 
 诊断只在已确认的原 GUI 任务与 NLoader 窗口绘制，返回后重新核对同一线程、窗口、根控件三元组、目标和尺寸；像素源保留整个会话。它不开放 SDK 的图形接口，也不表示 OpenGL 或 Doom 已可运行。
+
+
+## Z6III allocator and worker capabilities
+
+For `abi.mem = "z63_heap_v1"`, enabling either allocator entry requires all of:
+`services.mem_arena` and `services.heap.manager` explicitly present, nonzero,
+8-byte aligned and identical; the complete manager span must fit one declared
+`memory.native_ram = [{start=...,end=...}]` range and overlap neither mapped
+module storage nor loader slack/link storage. Native RAM ranges are half-open
+writable-object declarations, **not** proof that the heap is initialized at the
+current boot. No default arena and no fallback from one field to the other is
+accepted by either C generator.
+
+Every heap layout field is required and family-exact: `list_allocated=0x10`,
+`list_free=8`, `node_pool=0x78`, `node_count=0x400`, `node_bytes=0x18`,
+`node_next=0`, `node_base=8`, `node_size=0x10`, `guard_flag=0x20`,
+`guard_bytes=0x1000`, `round_bytes=0x1000`. These fields cover a 0x6078-byte
+manager including its embedded node pool. Missing RAM bounds, missing fields,
+mismatches, overflow, conflicts and ranges shorter than the whole object fail
+validation and generation. Existing Z8 allocator calling conventions are
+unchanged.
+
+Z63 worker wakes are messages with native wire fields `next@0`, `priority@8`,
+`self/payload@0x10`, with a `uintptr_t` callback argument. They do not grant GUI
+mask wake or forced task-exit capability. Z63 `services.native_card` declarations
+requiring GUI mask wake, `services.exit`, and Exec builds are rejected until
+those independent contracts have been audited. LoadOnly remains a load check;
+it never claims normal/forced program execution.
+
+Z63 execution evidence distinguishes the 32-byte D-cache CVAC wrapper and its
+204-byte `dcache_clean_body` from the IVAC wrappers used before/after file
+reads. It requires `services.dcache_clean` and its independent fingerprint;
+there is no Z63 fallback to `dcache_inv_post`. The Z63 I-cache body is exactly
+84 bytes, ending in its own IVAU/DSB/ISB/RET sequence. Z8 spans remain unchanged.
+The cacheable service remains a required audited entry; no zero/fake address or
+constant-true replacement is supplied.

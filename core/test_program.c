@@ -108,7 +108,7 @@ static void mock_registry(uint32_t type, uint32_t id, void **out)
 }
 
 static void fill_worker(void *worker, uint32_t id,
-                        void (*callback)(void *, uint32_t))
+                        void (*callback)(void *, uintptr_t))
 {
     uint8_t *w = worker;
     memset(w, 0, NLR_WORKER_SIZE);
@@ -124,7 +124,7 @@ static void fill_worker(void *worker, uint32_t id,
     memcpy(w + offsetof(struct nlr_runtime, load.svc), &table, sizeof table);
 }
 
-static void mock_worker_init(void *worker, void (*callback)(void *, uint32_t),
+static void mock_worker_init(void *worker, void (*callback)(void *, uintptr_t),
                              uint32_t mask, struct nlr_task_config *config)
 {
     (void)mask;
@@ -224,6 +224,7 @@ static void alternate_input(void *combined)
 
 static struct nlr_exit_services exit_services = {
     .bank = EXIT_BANK, .mask = EXIT_MASK,
+    .input_original = original_input,
     .suspend = mock_suspend, .resume = mock_resume,
     .terminate = mock_terminate, .restart = mock_restart,
 };
@@ -1168,6 +1169,7 @@ static void reset_mocks(void)
     after_api_read = 0;
     call_api_release_base = 0;
     exit_services.input_callback = 0;
+    exit_services.input_original = original_input;
     exit_services.release_mask = 0;
     release_during_api = 0;
     input_callback = original_input;
@@ -5966,6 +5968,14 @@ static void foreground_real_release_notifies_while_draining(void)
     CHECK(!registry_any(r, "app") && !r->exit_notify);
 }
 
+static int32_t stopped_message_send(void *flag, struct nlr_wake_message *message)
+{
+    CHECK(flag == (uint8_t *)message->owner + NLR_WORKER_FLAG_OFFSET);
+    CHECK(message->self == message && message->pending_events == NLR_LOAD_STOP_EVENT);
+    CHECK(message->state == (NLR_WAKE_QUEUED | NLR_WAKE_SENDING));
+    return NLR_OK;
+}
+
 static void foreground_busy_loop_stops_and_restarts(void)
 {
     for (uint32_t resources = 0; resources < 2; resources++) {
@@ -6010,9 +6020,29 @@ static void foreground_busy_loop_stops_and_restarts(void)
         /* The normal RUN event must never rerun the abandoned program. */
         nlr_load_event(&r->load, NLR_LOAD_RUN_EVENT);
         CHECK(r->load.state == 3 && call_count == 2 && !exec_releases);
+        const struct nlr_services *original_services = r->load.svc;
+        struct nlr_services message_services = *original_services;
+        if (resources) {
+            message_services.wake_family = NLR_WAKE_MESSAGE;
+            message_services.flag_wake = stopped_message_send;
+            r->load.svc = &message_services;
+            CHECK(nlr_worker_wake(r->load.svc, &r->load.worker, &r->load.wake,
+                                    NLR_LOAD_STOP_EVENT) == NLR_OK);
+            CHECK(nlr_worker_wake(r->load.svc, &r->load.worker, &r->load.wake,
+                                    NLR_LOAD_STOP_EVENT) == NLR_OK);
+            nlr_load_event(&r->load, NLR_LOAD_STOP_EVENT);
+            CHECK(r->load.state == 3 && !exec_releases);
+        }
         worker_context = 1;
-        nlr_load_event(&r->load, NLR_LOAD_STOP_EVENT);
+        nlr_load_event(&r->load, resources ? (uintptr_t)&r->load.wake : NLR_LOAD_STOP_EVENT);
         worker_context = 0;
+        if (resources) {
+            CHECK(r->load.wake.state == 0);
+            uint32_t releases = release_calls;
+            nlr_load_event(&r->load, (uintptr_t)&r->load.wake);
+            CHECK(release_calls == releases);
+        }
+        r->load.svc = original_services;
         CHECK(!r->load.state && r->load.last_result == NLR_OK);
         CHECK(r->load.program.returned && r->load.program.exit_requested);
         CHECK(!r->load.program.jump_armed && !r->load.program.code_allocation);
@@ -6035,6 +6065,7 @@ static void foreground_busy_loop_stops_and_restarts(void)
         CHECK(r->load.program.stop_requested && !r->program_pending);
         /* A later native registration cannot silently remove the hook. */
         input_callback = alternate_input;
+        exit_services.input_original = alternate_input;
         call_busy = call_owns_resources = 0;
         CHECK(nlr_runtime_start_program(r, 1, 2) == NLR_OK);
         CHECK(input_callback == nlr_runtime_exit_input);
@@ -6085,6 +6116,33 @@ static void foreground_stop_failures_retain_ownership(void)
         CHECK(stop_event_count == calls); /* no uncertain-operation retry */
         nlr_load_event(&r->load, NLR_LOAD_STOP_EVENT);
         CHECK(!exec_releases && release_calls == stop_release_base);
+    }
+}
+
+static void foreground_hook_rejects_unverified_slot(void)
+{
+    for (uint32_t failure = 0; failure < 4; failure++) {
+        struct nlr_runtime *r = program_fixture("app", "foreground", NLR_KIND_FOREGROUND);
+        if (!r) return;
+        exit_services.input_callback = &input_callback;
+        if (failure == 0) exit_services.input_original = 0;
+        if (failure == 1) input_callback = alternate_input;
+        if (failure == 2) exit_services.bank = 3;
+        if (failure == 3) {
+            mock_program_services.input_slot = &input_callback;
+            mock_program_services.input_original = original_input;
+        }
+        void (*before)(void *) = input_callback;
+        CHECK(nlr_runtime_start_program(r, 0, 2) == NLR_OK);
+        CHECK(input_callback == before && !r->exit_original_input && !r->io.hooked);
+        if (failure == 3) {
+            nlr_program_io_install(r);
+            CHECK(input_callback == before && !r->io.hooked);
+        }
+        exit_services.bank = EXIT_BANK;
+        mock_program_services.input_slot = 0;
+        nlr_load_event(&r->load, NLR_LOAD_RUN_EVENT);
+        CHECK(r->load.state == 0);
     }
 }
 
@@ -6282,6 +6340,7 @@ int main(void)
     foreground_real_release_notifies_while_draining();
     foreground_busy_loop_stops_and_restarts();
     foreground_stop_failures_retain_ownership();
+    foreground_hook_rejects_unverified_slot();
     foreground_hook_forwards_nonforeground_input();
 #elif defined(NLR_STAGE_PREPARE_ONLY)
 #ifdef NLR_STAGE_EXEC

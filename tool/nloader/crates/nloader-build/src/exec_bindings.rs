@@ -1,6 +1,6 @@
 //! Executable-page adapters for the audited Z8 mapping service family.
 use crate::Error;
-use nloader_profile::{MmuFamily, Profile};
+use nloader_profile::{CacheableStrategy, MmuFamily, Profile};
 use std::fmt::Write;
 
 pub(crate) const NEUTRAL: &str = r#"
@@ -11,6 +11,13 @@ const struct nlr_exec_services nlr_exec_services = { 0 };
 /// Select the declared mapping family; execution builds must never degrade to
 /// neutral bindings when declarations are incomplete.
 pub(crate) fn generate(profile: &Profile) -> Result<String, Error> {
+    if profile.services.exec.cacheable_strategy == CacheableStrategy::Z63TranslateMairV1
+        && profile.abi.mmu != Some(MmuFamily::Z63BlockV1)
+    {
+        return Err(Error::Object(
+            "z63_translate_mair_v1 requires z63_block_v1".into(),
+        ));
+    }
     match profile.abi.mmu {
         // The same service and the same bindings; the families differ only
         // in how the stock attribute dispatch encodes its arms, which is a
@@ -22,7 +29,8 @@ pub(crate) fn generate(profile: &Profile) -> Result<String, Error> {
 
 fn generate_block_v1(profile: &Profile) -> Result<String, Error> {
     let e = &profile.services.exec;
-    let fields = [
+    let derived = e.cacheable_strategy == CacheableStrategy::Z63TranslateMairV1;
+    let mut fields = vec![
         ("NLR_EXEC_MANAGER", e.manager),
         ("NLR_EXEC_CACHE_MANAGER", e.cache_manager),
         ("NLR_EXEC_QUERY", e.page_query),
@@ -30,22 +38,32 @@ fn generate_block_v1(profile: &Profile) -> Result<String, Error> {
         ("NLR_EXEC_TLB", e.tlb_sync),
         ("NLR_EXEC_TRANSLATE", e.mmu_translate),
         ("NLR_EXEC_ICACHE", e.icache_inval),
-        ("NLR_EXEC_CACHEABLE", e.cacheable),
         // The entry the profile names as its write-back when it has one.
         // The maintenance a read ends with is what every model used before
         // the two were told apart, and stays the fallback for a profile
         // that has not been given the separate declaration.
         (
             "NLR_EXEC_CLEAN",
-            profile
-                .services
-                .dcache_clean
-                .or(profile.services.dcache_inv_post),
+            if profile.abi.mmu == Some(MmuFamily::Z63BlockV1) {
+                profile.services.dcache_clean
+            } else {
+                profile
+                    .services
+                    .dcache_clean
+                    .or(profile.services.dcache_inv_post)
+            },
         ),
         ("NLR_EXEC_ALLOC", profile.services.mem_alloc),
         ("NLR_EXEC_FREE", profile.services.mem_free),
     ];
-    if fields.iter().any(|(_, value)| value.is_none()) || e.region_bytes != Some(0x200000) {
+    if !derived {
+        fields.push(("NLR_EXEC_CACHEABLE", e.cacheable));
+    }
+    if fields
+        .iter()
+        .any(|(_, value)| value.is_none_or(|address| address == 0))
+        || e.region_bytes != Some(0x200000)
+    {
         return Err(Error::Object(
             "mapping family requires every execution service and a 2 MiB region".into(),
         ));
@@ -94,22 +112,39 @@ fn generate_block_v1(profile: &Profile) -> Result<String, Error> {
     .unwrap();
     // The execution page comes from the same stock heap entry as the rest of
     // the loader, so it is allocated by the same convention.
-    out.push_str(
-        if profile
-            .abi
-            .mem
-            .is_some_and(nloader_profile::MemFamily::allocates_through_out)
-        {
-            ALLOCATOR_THROUGH_OUT
-        } else {
-            ALLOCATOR_RETURNS_POINTER
-        },
-    );
+    if profile
+        .abi
+        .mem
+        .is_some_and(nloader_profile::MemFamily::takes_arena)
+    {
+        let arena = profile
+            .resolve_mem_arena()?
+            .ok_or_else(|| Error::Object("explicit native allocator contract is missing".into()))?;
+        writeln!(
+            out,
+            "#define NLR_EXEC_MEM_ARENA ((uintptr_t)0x{arena:x}ULL)"
+        )
+        .unwrap();
+        out.push_str(ALLOCATOR_THROUGH_OUT_ARENA);
+    } else if profile
+        .abi
+        .mem
+        .is_some_and(nloader_profile::MemFamily::allocates_through_out)
+    {
+        out.push_str(ALLOCATOR_THROUGH_OUT);
+    } else {
+        out.push_str(ALLOCATOR_RETURNS_POINTER);
+    }
     out.push_str(&grant_reader(profile));
     let aligned_source = aligned_allocator(profile)?;
     let aligned = aligned_source.is_some();
     if let Some(source) = &aligned_source {
         out.push_str(source);
+    }
+    if derived {
+        out.push_str(include_str!(
+            "../../../../../core/include/nlr/z63_cacheable_native.h"
+        ));
     }
     out.push_str(ADAPTERS);
     if profile.services.heap.is_some() {
@@ -269,6 +304,25 @@ fn grant_reader(profile: &Profile) -> String {
 /// refuses a null destination. Called in the Z8 shape it returns -17, which
 /// as a pointer rounds up to 0x100000000 and is audited as if it were the
 /// page: the refusal has to be read from the status instead.
+const ALLOCATOR_THROUGH_OUT_ARENA: &str = r#"
+static int32_t nlr_exec_allocate(uint32_t bytes, void **out)
+{
+    int32_t (*allocate)(void *, uint32_t, void **) = (void *)NLR_EXEC_ALLOC;
+    if (!out || !bytes) return NLR_NOT_READY;
+    void *p = 0;
+    int32_t status = allocate((void *)NLR_EXEC_MEM_ARENA, bytes, &p);
+    /* Preserve a returned owner even when allocation reports an error. */
+    *out = p;
+    return status || !p ? NLR_NOT_READY : NLR_OK;
+}
+static int32_t nlr_exec_release(void *allocation)
+{
+    int32_t (*release)(void *, void *) = (void *)NLR_EXEC_FREE;
+    if (!allocation) return NLR_NOT_READY;
+    return release((void *)NLR_EXEC_MEM_ARENA, allocation) ? NLR_NOT_READY : NLR_OK;
+}
+"#;
+
 const ALLOCATOR_THROUGH_OUT: &str = r#"
 static int32_t nlr_exec_allocate(uint32_t bytes, void **out)
 {
@@ -276,12 +330,9 @@ static int32_t nlr_exec_allocate(uint32_t bytes, void **out)
     if (!out || !bytes) return NLR_NOT_READY;
     void *p = 0;
     int32_t status = allocate(bytes, &p);
-    if (status || !p) {
-        *out = 0;
-        return NLR_NOT_READY;
-    }
+    /* Preserve a returned owner even when allocation reports an error. */
     *out = p;
-    return NLR_OK;
+    return status || !p ? NLR_NOT_READY : NLR_OK;
 }
 static int32_t nlr_exec_release(void *allocation)
 {
@@ -531,6 +582,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn derived_generation_requires_complete_mapping_services() {
+        let mut profile = Profile::default();
+        profile.abi.mmu = Some(MmuFamily::Z63BlockV1);
+        profile.services.exec.cacheable_strategy = CacheableStrategy::Z63TranslateMairV1;
+        for address in [None, Some(0), Some(0x40170678)] {
+            profile.services.exec.cacheable = address;
+            let error = generate(&profile).unwrap_err().to_string();
+            assert!(error.contains("every execution service"), "{error}");
+        }
+    }
+
+    #[test]
     #[ignore = "requires clang on the host"]
     fn icache_chunks_cover_large_programs_and_stop_on_changed_native_state() {
         let adapter = ADAPTERS
@@ -652,5 +715,54 @@ mod tests {
         profile.services.exec.memalign = Some(0xc000);
         profile.services.heap = Some(Default::default());
         assert!(generate(&profile).is_err());
+    }
+    #[test]
+    fn z63_generator_has_no_invalidate_fallback_and_requires_cacheability() {
+        let mut p = Profile::default();
+        p.abi.mmu = Some(MmuFamily::Z63BlockV1);
+        let e = &mut p.services.exec;
+        e.manager = Some(0x1000);
+        e.cache_manager = Some(0x2000);
+        e.page_query = Some(0x3000);
+        e.page_protect = Some(0x4000);
+        e.tlb_sync = Some(0x5000);
+        e.mmu_translate = Some(0x6000);
+        e.icache_inval = Some(0x7000);
+        e.cacheable = Some(0x8000);
+        e.region_bytes = Some(0x200000);
+        e.flag_writable = Some(0x0c);
+        e.flag_executable = Some(0x0f);
+        p.services.dcache_inv_post = Some(0x9000);
+        p.services.mem_alloc = Some(0xa000);
+        p.services.mem_free = Some(0xb000);
+        p.memory.program_budget_blocks = Some(2);
+        p.memory.program_max_resident = Some(1);
+        assert!(generate(&p).is_err(), "IVAC must not become clean");
+        p.services.dcache_clean = Some(0xc000);
+        assert!(generate(&p)
+            .unwrap()
+            .contains("NLR_EXEC_CLEAN ((uintptr_t)0xc000ULL)"));
+        p.services.exec.cacheable = None;
+        assert!(
+            generate(&p).is_err(),
+            "no cacheable entry must remain a hard gate"
+        );
+        p.services.exec.cacheable_strategy = CacheableStrategy::Z63TranslateMairV1;
+        let derived = generate(&p).unwrap();
+        assert!(derived.contains("nlr_z63_cacheable_check(&ops, (uintptr_t)address)"));
+        assert!(derived.contains("#define NLR_EXEC_CACHEABLE nlr_exec_z63_cacheable"));
+        assert!(!derived.contains("#define NLR_EXEC_CACHEABLE ((uintptr_t)"));
+        p.abi.mmu = Some(MmuFamily::Z8BlockV1);
+        assert!(generate(&p)
+            .unwrap_err()
+            .to_string()
+            .contains("requires z63_block_v1"));
+        p.abi.mmu = Some(MmuFamily::Z63BlockV1);
+        p.abi.mem = Some(nloader_profile::MemFamily::Z63HeapV1);
+        p.services.exec.cacheable = Some(0x8000);
+        assert!(
+            generate(&p).is_err(),
+            "no implicit arena in execution bindings"
+        );
     }
 }

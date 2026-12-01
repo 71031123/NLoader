@@ -56,7 +56,7 @@ static void lookup(uint32_t type, uint32_t id, void **out)
                ? registry[id] : 0;
 }
 
-static void worker_init(void *worker, void (*callback)(void *, uint32_t),
+static void worker_init(void *worker, void (*callback)(void *, uintptr_t),
                          uint32_t mask, struct nlr_task_config *config)
 {
     CHECK(mask == NLR_LOAD_RUN_EVENT);
@@ -351,7 +351,7 @@ int main(void)
 
     boot_reset(); r = 0; partial_worker = 1;
     CHECK(nlr_runtime_create(&r, &nlr_services, NLR_ARENA_BYTES) == NLR_PARTIAL);
-    CHECK(r && r->private_text && !r->private_text->ready);
+    CHECK(r && !r->private_text && !r->load.ready);
     before = allocations;
     CHECK(nlr_runtime_attach(&nlr_services, NLR_ARENA_BYTES, 0) == r);
     CHECK(!nlr_private_text_pool_ready(r));
@@ -361,16 +361,17 @@ int main(void)
     boot_reset(); r = 0;
     CHECK(nlr_runtime_create(&r, &nlr_services, NLR_ARENA_BYTES) == NLR_OK);
     struct nlr_runtime *other = 0;
-    CHECK(nlr_runtime_create(&other, &nlr_services, NLR_ARENA_BYTES) == NLR_OK);
+    CHECK(nlr_runtime_create(&other, &nlr_services, NLR_ARENA_BYTES) == NLR_BUSY);
     before = allocations;
-    CHECK(nlr_runtime_find(&nlr_services, 0) == 0);
-    CHECK(strcmp(get(TOKEN(0), &length, &style), "Loader memory unavailable") == 0);
+    CHECK(!other && nlr_runtime_find(&nlr_services, 0) == r);
+    CHECK(nlr_private_text_pool_ready(r));
     CHECK(allocations == before && releases == 0);
 
     for (int fail = 0; fail < 4; fail++) {
         boot_reset(); fail_allocation = fail; r = 0;
-        CHECK(nlr_runtime_create(&r, &nlr_services, NLR_ARENA_BYTES) == NLR_NOT_READY);
-        CHECK(!r && releases == (uint32_t)fail && starts == 0);
+        CHECK(nlr_runtime_create(&r, &nlr_services, NLR_ARENA_BYTES) == (fail ? NLR_PARTIAL : NLR_NOT_READY));
+        CHECK((fail ? r && r->owners.halted : !r) && starts == 0);
+        CHECK(releases == (uint32_t)(fail ? fail - 1 : 0));
         before = allocations;
         CHECK(strcmp(get(TOKEN(0), &length, &style), "Loader memory unavailable") == 0);
         CHECK(allocations == before);
@@ -381,8 +382,8 @@ int main(void)
         if (bad == 1) current_id = NLR_REGISTRY_IDS + 1;
         if (bad == 2) gui[NLR_WORKER_NAME_OFFSET] = 'X';
         if (bad == 3) memset(gui + NLR_WORKER_SELF_OFFSET, 0, 8);
-        CHECK(nlr_runtime_create(&r, &nlr_services, NLR_ARENA_BYTES) == NLR_NOT_READY);
-        CHECK(!r && starts == 0 && releases == 3);
+        CHECK(nlr_runtime_create(&r, &nlr_services, NLR_ARENA_BYTES) == NLR_PARTIAL);
+        CHECK(r && r->constructing == 2 && starts == 0 && releases == 2);
         original_pool_unchanged();
     }
     boot_reset();

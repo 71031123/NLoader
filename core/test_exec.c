@@ -1,4 +1,7 @@
 #include "nlr/exec.h"
+
+struct nlr_owner_book *nlr_owner_book_find(const struct nlr_services *services)
+{ (void)services; return 0; }
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -213,7 +216,12 @@ int main(void)
             fail_at = failure;
             assert(run(&state, 0) == NLR_EXEC_RESTORE);
             assert(state.allocation && !releases && state.returned);
-            assert(run(&state, 0) == NLR_BUSY);
+            /* A failed release poisons its owner; retries must make no service calls. */
+            assert(state.owners.halted == (failure == 12));
+            old_count = event_count;
+            assert(run(&state, 0) ==
+                   (failure == 12 ? NLR_EXEC_RESTORE : NLR_BUSY));
+            assert(event_count == old_count);
             free(raw);
             raw = 0;
             memset(&state, 0, sizeof(state));

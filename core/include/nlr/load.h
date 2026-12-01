@@ -76,6 +76,12 @@ struct nlr_load {
     /* Must be first: the firmware hands the worker pointer to our callback. */
     struct nlr_worker worker;
     struct nlr_task_config task;
+    /* The message the wake entry queues, for a family whose send
+     * carries an object instead of a bit mask (services.h
+     * flag_wake). The kernel links it into the flag and the worker
+     * reads it back after the enqueue returned, so it has to live
+     * here rather than on the sender's stack. */
+    struct nlr_wake_message wake;
     const struct nlr_services *svc;
     /* Program file of the next attempt, a full card path the caller keeps
      * alive. The page selects it per check from the directory. */
@@ -85,6 +91,7 @@ struct nlr_load {
     uint32_t state; /* atomic: 0 idle, 1 queued, 2 loading, 3 stopped cleanup,
                     * 4 uncertain stop (retained until reboot) */
     uint32_t ready;
+    uint32_t bootstrap_registered;
     int32_t last_result;
     uint32_t image_bytes;
     uint32_t entry_offset;
@@ -119,6 +126,7 @@ struct nlr_load {
      * uncertain release/cleanup stays recorded and forbids later loading. */
     uint8_t *home_arena;
     uint32_t home_capacity;
+    struct nlr_owner_book spill_owners;
     void *spill_request;
     uint32_t spill_bytes;
     uint32_t spill_uncertain;
@@ -198,6 +206,6 @@ int nlr_load_now(struct nlr_load *l);
  * execution here. */
 int nlr_load_file(struct nlr_load *l);
 /* Worker callback: the firmware passes the worker pointer it was given. */
-void nlr_load_event(void *self, uint32_t events);
+void nlr_load_event(void *self, uintptr_t events);
 
 #endif

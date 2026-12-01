@@ -34,6 +34,7 @@ static int autoload_active(const struct nlr_runtime *r)
 /* Worker idle is the acquire boundary for resident/registration ownership. */
 static int runtime_uncertain(const struct nlr_runtime *r)
 {
+    if (r->constructing || __atomic_load_n(&r->owners.halted, __ATOMIC_ACQUIRE)) return 1;
     if (__atomic_load_n(&r->load.spill_uncertain, __ATOMIC_ACQUIRE)) return 1;
 #if NLR_HAS_NATIVE_CARD
     if (nlr_native_card_uncertain(r))
@@ -55,6 +56,7 @@ static int runtime_uncertain(const struct nlr_runtime *r)
 
 static int uncertain_result(const struct nlr_runtime *r)
 {
+    if (r->constructing || __atomic_load_n(&r->owners.halted, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
     if (__atomic_load_n(&r->load.spill_uncertain, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
 #if NLR_HAS_NATIVE_CARD
     if (nlr_native_card_uncertain(r))
@@ -216,19 +218,26 @@ static int runtime_autoload_guard(struct nlr_runtime *r, uint32_t pending)
  * the buffer starts on the first line inside an allocation padded by one
  * line. Returns the buffer and the allocation to release, or null with
  * nothing held. */
-static uint8_t *alloc_lines(const struct nlr_services *svc, uint32_t bytes,
-                            void **allocation)
+static uint8_t *alloc_lines_book(const struct nlr_services *svc,
+                                 struct nlr_owner_book *book, uint32_t bytes,
+                                 void **allocation)
 {
     *allocation = 0;
     if (bytes > UINT32_MAX - 2u * NLR_CACHE_LINE)
         return 0;
     uint32_t size = nlr_cache_lines(bytes) + NLR_CACHE_LINE;
-    *allocation = nlr_alloc_whole(svc, size);
+    *allocation = nlr_alloc_whole_book(svc, book, size);
     if (!*allocation)
         return 0;
     uintptr_t base = (uintptr_t)*allocation;
     return (uint8_t *)((base + NLR_CACHE_LINE - 1u) &
                        ~(uintptr_t)(NLR_CACHE_LINE - 1u));
+}
+
+static uint8_t *alloc_lines(const struct nlr_services *svc, uint32_t bytes,
+                            void **allocation)
+{
+    return alloc_lines_book(svc, nlr_owner_book_find(svc), bytes, allocation);
 }
 
 struct nlr_runtime *nlr_runtime_find(const struct nlr_services *svc,
@@ -281,24 +290,75 @@ struct nlr_runtime *nlr_runtime_find(const struct nlr_services *svc,
     return found;
 }
 
-static int exit_services_ready(const struct nlr_exit_services *exit)
+/* During construction the family writes its self pointer only when
+ * worker_start runs. Validate the registered object against the root we
+ * allocated rather than relaxing the general registry scan. */
+static int runtime_worker_registered(const struct nlr_runtime *r,
+                                     const struct nlr_services *svc)
 {
-    return exit && exit->input_callback && exit->mask && exit->suspend &&
-           exit->resume && exit->terminate && exit->restart;
+    if (!r || !svc || !svc->registry_lookup || r->constructing != 1 ||
+        r->load.svc != svc)
+        return 0;
+    const uint8_t *w = r->load.worker.opaque;
+    uint32_t task_id = nlr_le32(w + NLR_WORKER_ID_OFFSET);
+    uint32_t flag_id = nlr_le32(w + NLR_WORKER_FLAG_OFFSET);
+    uint64_t address = (uint64_t)(uintptr_t)&r->load.worker;
+    uint64_t self = *(const volatile uint64_t *)(w + NLR_WORKER_SELF_OFFSET);
+    if (!task_id || task_id > NLR_REGISTRY_IDS || !flag_id ||
+        flag_id > NLR_REGISTRY_IDS || (self && self != address) ||
+        *(const volatile uint64_t *)(w + NLR_WORKER_CALLBACK_OFFSET) !=
+            (uint64_t)(uintptr_t)nlr_load_event)
+        return 0;
+    for (uint32_t n = 0; n < NLR_TASK_NAME_SIZE; n++)
+        if (w[NLR_WORKER_NAME_OFFSET + n] !=
+            (uint8_t)r->load.task.name[n])
+            return 0;
+    void *registered = 0;
+    svc->registry_lookup(NLR_REGISTRY_TYPE_TASK, task_id, &registered);
+    return registered == &r->load.worker;
+}
+
+struct nlr_owner_book *nlr_owner_book_find(const struct nlr_services *svc)
+{
+    if (!svc) svc = &nlr_services;
+    struct nlr_runtime *r = nlr_runtime_find(svc, 0);
+    return r && r->load.in_runtime ? &r->owners : 0;
+}
+
+static int exit_services_ready(const struct nlr_services *svc)
+{
+    const struct nlr_exit_services *exit = svc ? svc->exit : 0;
+    if (!exit || !exit->input_callback || !exit->input_original ||
+        exit->input_original == nlr_runtime_exit_input || exit->bank >= 3u ||
+        !exit->mask || (exit->release_mask & ~exit->mask) || !exit->suspend ||
+        !exit->resume || !exit->terminate || !exit->restart ||
+        !nlr_worker_wake_ready(svc))
+        return 0;
+    const struct nlr_program_services *ps = svc->program;
+    if (ps && ps->input_slot == exit->input_callback)
+        return 0;
+    struct nlr_scan_view view;
+    if (nlr_platform_scan_view(svc, &view) &&
+        (view.banks > 3u || view.bank_base != 8u || view.bank_stride != 20u))
+        return 0;
+    if (svc->platform && svc->platform->scan &&
+        !nlr_platform_scan_view(svc, &view))
+        return 0;
+    return 1;
 }
 
 static void exit_install(struct nlr_runtime *r)
 {
     const struct nlr_exit_services *exit = r->load.svc->exit;
-    if (!exit_services_ready(exit))
+    if (!exit_services_ready(r->load.svc))
         return;
-    void (*original)(void *) =
-        __atomic_load_n(exit->input_callback, __ATOMIC_ACQUIRE);
-    if (!original || original == nlr_runtime_exit_input)
+    void (*original)(void *) = exit->input_original;
+    if (__atomic_load_n(exit->input_callback, __ATOMIC_ACQUIRE) != original)
         return;
     r->exit_original_input = original;
-    __atomic_store_n(exit->input_callback, nlr_runtime_exit_input,
-                     __ATOMIC_RELEASE);
+    if (!__atomic_compare_exchange_n(exit->input_callback, &original,
+            nlr_runtime_exit_input, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        r->exit_original_input = 0;
 }
 
 static void exit_uncertain(struct nlr_runtime *r, int result)
@@ -350,11 +410,14 @@ static void exit_foreground(struct nlr_runtime *r)
     }
     /* The old context is dead. The wrapper starts fresh on this same task,
      * receives the stop event, and uses normal program_finish cleanup. */
+    /* The terminated worker never reached nlr_wake_finish; clear its
+     * consuming state before restarting so NLR_LOAD_STOP_EVENT is delivered. */
+    nlr_wake_finish(l->svc, &l->worker, &l->wake);
     __atomic_store_n(&l->state, 3u, __ATOMIC_RELEASE);
     result = exit->restart(&l->worker);
     if (result == NLR_OK)
-        result = l->svc->flag_set(l->worker.opaque + NLR_WORKER_FLAG_OFFSET,
-                                  NLR_LOAD_STOP_EVENT);
+        result = nlr_worker_wake(l->svc, &l->worker, &l->wake,
+                                 NLR_LOAD_STOP_EVENT);
     if (result != NLR_OK) {
         __atomic_store_n(&l->state, 4u, __ATOMIC_RELEASE);
         exit_uncertain(r, result);
@@ -368,7 +431,7 @@ static int exit_menu_available(const struct nlr_runtime *r)
     return card && card->menu.dispatch && card->menu.current_window &&
         card->menu.loader_window && card->menu.gui_state &&
         card->menu.menu_press_code && card->menu.callee &&
-        card->menu.wake_mask && r->load.svc->flag_set;
+        card->menu.wake_mask && (card->menu.wake_flag_set || (r->load.svc->gui_mask_capable && r->load.svc->flag_set));
 #else
     (void)r;
     return 0;
@@ -393,18 +456,24 @@ static void exit_menu_queue(struct nlr_runtime *r, uint32_t event)
     uintptr_t flag = 0;
     if (nlr_native_card_ram_span(card, (uintptr_t)reference, sizeof(uint64_t)))
         flag = (uintptr_t)nlr_native_card_u64(reference);
-    r->exit_menu_result = nlr_native_card_ram_span(card, flag, sizeof(uint32_t)) ?
-        r->load.svc->flag_set((void *)flag, menu->wake_mask) : NLR_NOT_READY;
+    int32_t (*flag_set_fn)(void *, uint32_t) = menu->wake_flag_set ? menu->wake_flag_set : r->load.svc->flag_set;
+    r->exit_menu_result = (flag_set_fn && nlr_native_card_ram_span(card, flag, sizeof(uint32_t))) ?
+        flag_set_fn((void *)flag, menu->wake_mask) : NLR_NOT_READY;
 #else
     (void)r; (void)event;
 #endif
+}
+
+static uint32_t exit_menu_active_state(const struct nlr_native_card_menu *menu)
+{
+    return menu->gui_state_active ? menu->gui_state_active : 1u;
 }
 
 static int exit_menu_on_loader(const struct nlr_runtime *r)
 {
 #if NLR_HAS_NATIVE_CARD
     const struct nlr_native_card_menu *menu = &r->load.svc->native_card->menu;
-    return *menu->gui_state == 1u && menu->current_window() == menu->loader_window;
+    return *menu->gui_state == exit_menu_active_state(menu) && menu->current_window() == menu->loader_window;
 #else
     (void)r;
     return 0;
@@ -561,7 +630,7 @@ void nlr_runtime_exit_menu_checkpoint(struct nlr_runtime *r)
     /* A previous physical edge is never delivered to another page. Discard
      * this queue entry with an explicit refusal; it must not fire later when
      * the user happens to return to NLoader. The retained fields stay audit data. */
-    if (*menu->gui_state != 1u || menu->current_window() != menu->loader_window) {
+    if (*menu->gui_state != exit_menu_active_state(menu) || menu->current_window() != menu->loader_window) {
         __atomic_compare_exchange_n(&r->exit_menu_pending, &event, 0u, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         r->exit_menu_result = NLR_REFUSED;
@@ -584,8 +653,13 @@ void nlr_runtime_exit_menu_checkpoint(struct nlr_runtime *r)
 void nlr_runtime_exit_input(void *combined)
 {
     struct nlr_runtime *r = nlr_runtime_find(&nlr_services, 0);
-    if (!r || !exit_services_ready(r->load.svc->exit))
+    if (!r)
         return;
+    if (!exit_services_ready(r->load.svc)) {
+        if (r->exit_original_input)
+            r->exit_original_input(combined);
+        return;
+    }
     const struct nlr_exit_services *exit = r->load.svc->exit;
     void (*original)(void *) = r->exit_original_input;
     if (!combined) {
@@ -702,102 +776,97 @@ static void *boot_veil_alloc(const struct nlr_services *svc, uint32_t bytes);
 int nlr_runtime_create(struct nlr_runtime **out, const struct nlr_services *svc,
                        uint32_t arena_bytes)
 {
-    if (!out || *out)
-        return NLR_BUSY;
-    if (!svc || !svc->release || !svc->worker_init ||
-        !svc->worker_start || !svc->registry_lookup || !svc->flag_set)
-        return NLR_NOT_READY;
+    if (!out || *out) return NLR_BUSY;
+    if (!svc || !svc->release || !svc->worker_init || !svc->worker_start ||
+        !svc->registry_lookup || !nlr_worker_wake_ready(svc)) return NLR_NOT_READY;
+    uint32_t named = 0;
+    (void)nlr_runtime_find(svc, &named);
+    if (named) return NLR_BUSY;
+    /* The first root allocation still needs an outer bootstrap owner to
+     * diagnose a failed allocation with a non-null unusable request. No
+     * arbitrary RAM anchor or writable XIP storage is invented here. */
     void *memory = nlr_alloc_whole(svc, (uint32_t)sizeof(struct nlr_runtime));
-    if (!memory)
-        return NLR_NOT_READY;
-    uint8_t *raw = memory;
-    for (size_t n = 0; n < sizeof(struct nlr_runtime); n++)
-        raw[n] = 0;
-    *out = memory;
-    void *arena_request = 0;
-    uint8_t *arena = ((uintptr_t)memory & 7)
-                         ? 0
-                         : alloc_lines(svc, arena_bytes, &arena_request);
-    if (!arena) {
-        svc->release(memory);
-        *out = 0;
-        return NLR_NOT_READY;
-    }
-    /* Directory buffer: separate from the program arena, which a check
-     * overwrites while the page still shows names from the directory. */
-    void *directory_request = 0;
-    uint8_t *directory = alloc_lines(svc, NLR_MANIFEST_BYTES, &directory_request);
-    if (!directory) {
-        svc->release(arena_request);
-        svc->release(memory);
-        *out = 0;
-        return NLR_NOT_READY;
-    }
-    (*out)->directory_buffer = directory;
-    (*out)->directory_result = NLR_NOT_READY;
-    (*out)->enabled_save_result = NLR_NOT_READY;
-    (*out)->autoload.enabled_result = NLR_NOT_READY;
-    (*out)->autoload.recovery_result = NLR_NOT_READY;
-    (*out)->autoload.boot_index = -1;
-    (*out)->autoload.boot_result = NLR_NOT_READY;
-    (*out)->checked = NLR_NO_CHECK;
-    (*out)->check_result = NLR_NOT_READY;
+    if (!memory) return NLR_NOT_READY;
+    if ((uintptr_t)memory & 7u) return NLR_PARTIAL;
+    for (size_t n = 0; n < sizeof(struct nlr_runtime); n++) ((uint8_t *)memory)[n] = 0;
+    struct nlr_runtime *r = memory;
+    *out = r;
+    r->load.svc = svc;
+    r->load.in_runtime = 1;
+    r->load.task = nlr_task_config;
+    r->constructing = 1;
+    r->load.last_result = NLR_PARTIAL;
+    nlr_wake_init(&r->load.wake, &r->load.worker);
+    /* Publish a disabled, discoverable root BEFORE allocating children.
+     * A registered root is retained for this boot even after failed setup;
+     * no child failure can free the only book that records its owners. */
+    uint32_t mask = NLR_LOAD_RUN_EVENT | (svc->exit ? NLR_LOAD_STOP_EVENT : 0u);
+    svc->worker_init(&r->load.worker, nlr_load_event, mask, &r->load.task);
+    r->load.svc = svc;
+    uint32_t task_id = nlr_le32(r->load.worker.opaque + NLR_WORKER_ID_OFFSET);
+    uint32_t flag_id = nlr_le32(r->load.worker.opaque + NLR_WORKER_FLAG_OFFSET);
+    if (!task_id || task_id > NLR_REGISTRY_IDS || !flag_id || flag_id > NLR_REGISTRY_IDS ||
+        !runtime_worker_registered(r, svc)) return NLR_PARTIAL;
+    r->load.bootstrap_registered = 1;
+    void *arena_request = 0, *directory_request = 0;
+    uint8_t *arena = alloc_lines_book(svc, &r->owners, arena_bytes, &arena_request);
+    uint8_t *directory = arena ? alloc_lines_book(svc, &r->owners, NLR_MANIFEST_BYTES, &directory_request) : 0;
+    if (!directory) goto partial;
+    r->directory_buffer = directory;
+    r->directory_result = NLR_NOT_READY;
+    r->enabled_save_result = NLR_NOT_READY;
+    r->autoload.enabled_result = NLR_NOT_READY;
+    r->autoload.recovery_result = NLR_NOT_READY;
+    r->autoload.boot_index = -1;
+    r->autoload.boot_result = NLR_NOT_READY;
+    r->checked = NLR_NO_CHECK;
+    r->check_result = NLR_NOT_READY;
 #if NLR_HAS_GRAPHICS
-    nlr_graphics_runtime_init(*out);
+    nlr_graphics_runtime_init(r);
 #endif
 #if NLR_HAS_PRIVATE_TEXT
-    if (nlr_private_text_pool_prepare(*out, svc) != NLR_OK) {
-        svc->release(directory_request);
-        svc->release(arena_request);
-        svc->release(memory);
-        *out = 0;
-        return NLR_NOT_READY;
-    }
+    if (nlr_private_text_pool_prepare(r, svc) != NLR_OK) goto partial;
 #endif
     struct nlr_task_config task = nlr_task_config;
-    int status = nlr_load_init(&(*out)->load, svc, arena, arena_bytes, &task);
-    /* This loader is a runtime's own: its completions may carry an
-     * autoload pass forward (core/load.c). */
-    (*out)->load.in_runtime = 1;
-    if (status == NLR_OK || status == NLR_PARTIAL)
-        nlr_trace_record(&(*out)->load, 'N', status);
+    int status = nlr_load_init(&r->load, svc, arena, arena_bytes, &task);
+    r->load.in_runtime = 1;
+    nlr_trace_record(&r->load, 'N', status);
+    if (status != NLR_OK) goto partial;
+    r->constructing = 0;
 #if NLR_HAS_PRIVATE_TEXT
-    if (status == NLR_OK && nlr_runtime_find(svc, 0) == *out)
-        nlr_private_text_pool_publish(*out);
+    nlr_private_text_pool_publish(r);
 #endif
-    if (status == NLR_OK && exit_services_ready(svc->exit) &&
-        nlr_runtime_find(svc, 0) == *out)
-        exit_install(*out);
-    if (status == NLR_OK && nlr_runtime_find(svc, 0) == *out)
-        if (!svc->input)
-            nlr_program_io_install(*out);
-    if (status && status != NLR_PARTIAL) {
-        /* worker_init was never reached, so nothing kernel-side can reference
-         * this memory and the attempt is fully reversible. Unwinding keeps a
-         * repeated failure from leaking a runtime and an arena per attempt.
-         * NLR_PARTIAL is retained instead: kernel objects may reference the
-         * struct or the arena, and only their owner can resolve that. */
-#if NLR_HAS_PRIVATE_TEXT
-        svc->release((*out)->private_text);
-#endif
-        svc->release(directory_request);
-        svc->release(arena_request);
-        svc->release(memory);
-        *out = 0;
-    }
-    /* The log, for a model that names its file: granted whole, kept for
-     * the boot like the runtime. */
-    if (*out && svc->journal_path) {
+    if (exit_services_ready(svc)) exit_install(r);
+    if (!svc->input) nlr_program_io_install(r);
+    if (svc->journal_path) {
         struct nlr_journal *j = boot_veil_alloc(svc, (uint32_t)sizeof *j);
         if (j) {
-            for (size_t n = 0; n < sizeof *j; n++)
-                ((volatile uint8_t *)j)[n] = 0;
-            (*out)->load.journal = j;
+            for (size_t n = 0; n < sizeof *j; n++) ((volatile uint8_t *)j)[n] = 0;
+            r->load.journal = j;
             nlr_journal(j, "---- boot: NLoader ABI %u, %s %s", NLR_ABI_VERSION,
                         nlr_identity.model, nlr_identity.firmware);
         }
     }
-    return status;
+    return NLR_OK;
+partial:
+    /* Aggregate cleanup: every live child is attempted exactly once, every
+     * failure remains UNCERTAIN in the boot root. Even cleanly released
+     * child views are cleared; the disabled root is not a usable runtime. */
+    for (uint32_t n = 0; n < NLR_OWNER_SLOTS; n++) {
+        struct nlr_owner_slot *owner = &r->owners.slots[n];
+        if (owner->state == NLR_OWNER_LIVE)
+            (void)nlr_owner_release(&r->owners, svc->release, owner->request);
+    }
+    r->directory_buffer = 0;
+#if NLR_HAS_PRIVATE_TEXT
+    r->private_text = 0;
+#endif
+    r->load.arena = 0;
+    r->load.ready = 0;
+    r->constructing = 2;
+    r->load.last_result = NLR_EXEC_RESTORE;
+    __atomic_store_n(&r->owners.halted, 1u, __ATOMIC_RELEASE);
+    return NLR_PARTIAL;
 }
 
 struct nlr_runtime *nlr_runtime_attach(const struct nlr_services *svc,
@@ -1077,7 +1146,7 @@ static int discover_listed(struct nlr_runtime *r, struct nlr_manifest *m,
         else if (!took)
             left_out++;
     }
-    svc->release(request);
+    if (nlr_release_owned(svc, request) != NLR_OK) return NLR_EXEC_RESTORE;
     nlr_trace_record(&r->load, 'p', (int32_t)(added << 16 | left_out));
     if (!added)
         return result;
@@ -1336,8 +1405,8 @@ static int recheck_manifest(struct nlr_load *load, const char *id,
             break;
         }
     }
-    if (svc->release(allocation) != NLR_OK && result == NLR_OK)
-        result = NLR_NOT_READY;
+    if (nlr_release_owned(svc, allocation) != NLR_OK)
+        result = NLR_EXEC_RESTORE;
     return result;
 }
 
@@ -2177,8 +2246,11 @@ static void boot_veil_release(struct nlr_runtime *r, int put_back)
         p->blank_ms = 0;
         p->refused = 0;
     }
-    if (r->autoload.veil_keep && svc && svc->release)
-        svc->release(r->autoload.veil_keep);
+    if (r->autoload.veil_keep && svc && svc->release &&
+        nlr_release_owned(svc, r->autoload.veil_keep) != NLR_OK) {
+        r->load.last_result = NLR_EXEC_RESTORE;
+        /* Original request survives in owners; no view of it remains. */
+    }
     r->autoload.veil_keep = 0;
 }
 
@@ -3083,7 +3155,7 @@ int nlr_runtime_boot_escape(struct nlr_runtime *r)
         if (!ps->input_object &&
             (!nlr_platform_scan_view(r->load.svc, &view) || !view.object))
             return NLR_OK; /* no object to read: the escape reads nothing */
-        if (exit_services_ready(r->load.svc->exit) && !ps->input_slot) {
+        if (exit_services_ready(r->load.svc) && !ps->input_slot) {
             exit_install(r);
             if (!r->exit_original_input)
                 return NLR_NOT_READY;

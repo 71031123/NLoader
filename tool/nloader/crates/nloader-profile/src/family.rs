@@ -28,9 +28,9 @@ pub struct Abi {
 }
 
 /// The heap service's calling convention. Z8's allocator returns the payload
-/// and picks a heap by index. Z 6III's takes the destination and returns a
-/// status, refusing a null destination outright (`sub_40171490` begins with
-/// that test), so its pointer can only come back through the argument.
+/// and picks a heap by index. Z 6III's `sub_40171490(arena, bytes, &out)` and
+/// `sub_401715b8(arena, ptr)` take the explicitly configured heap/arena manager
+/// as arg 0, write the payload through `&out`, and return a status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemFamily {
     #[serde(rename = "z8_heap_v1")]
@@ -42,6 +42,10 @@ pub enum MemFamily {
 impl MemFamily {
     /// Whether the allocator writes the payload through an out pointer.
     pub fn allocates_through_out(self) -> bool {
+        matches!(self, Self::Z63HeapV1)
+    }
+    /// Whether `mem_alloc`/`mem_free` take the arena manager as arg 0.
+    pub fn takes_arena(self) -> bool {
         matches!(self, Self::Z63HeapV1)
     }
 }
@@ -94,25 +98,46 @@ pub enum TaskFamily {
     #[serde(rename = "z8_worker_v1")]
     Z8WorkerV1,
     /// The same worker objects on Z 6III V2.00 -- same 0x58 bytes, same flag
-    /// slot at +0x38, same callback at +0x48 -- with one difference at the
-    /// wake. Its set entry is the kernel's own `set_flg(ID, FLGPTN)`: it
-    /// bounds its first argument against the kernel's flag count and uses it
-    /// to index the flag table, so the slot at worker+0x38 holds the created
-    /// flag's **id**, not the object. Measured on a running body: the slot
-    /// held an id, that id's table entry was the object the worker's task
-    /// block named as what it waits on, and a Z8 shaped wake passing the
-    /// slot's address was refused as a bad id while waking nothing.
+    /// slot at +0x38, same callback at +0x48 -- with two differences. The
+    /// first is at the wake: the send entry takes `(id, message)`. The slot
+    /// at worker+0x38 holds the queue id, while the second argument names a
+    /// retained writable message whose +0x10 payload reaches the callback.
+    /// An id-valued slot does not imply a `set_flg(ID, mask)` calling convention.
+    ///
+    /// The second is at the construction call: the stock initializer is
+    /// `(worker, callback, config)`, three arguments, and `config` arrives in
+    /// the register the contract uses for the wake mask. It creates the flag
+    /// into worker+0x38, stores the callback at worker+0x48 and hands the
+    /// kernel a body that calls back with `(self, payload)`; the object's id,
+    /// its name and its starter pointer are filled in by the stock task
+    /// constructor it delegates to, not by the initializer itself. Calling the
+    /// raw entry with the contract's four arguments would land the mask where
+    /// the config belongs, so generation has to adapt rather than wire it
+    /// directly.
     #[serde(rename = "z63_worker_v1")]
     Z63WorkerV1,
 }
 
 impl TaskFamily {
-    /// Whether the flag slot at worker+0x38 holds a kernel id that the wake
-    /// must load, rather than the flag object the stock entry consumes
-    /// directly. An address passed where an id belongs is simply refused
-    /// (E_ID) and nothing is woken, which is silent: the set entry's
-    /// callers here ignore the result.
+    /// Whether worker+0x38 contains an id rather than an inline object.
+    /// The second argument is determined independently by `wake_takes_message`.
     pub fn flag_slot_is_id(self) -> bool {
+        matches!(self, Self::Z63WorkerV1)
+    }
+    /// Whether the stock initializer takes `(worker, callback, config)` and so
+    /// cannot be called through the contract's `(worker, callback, mask,
+    /// config)`. The core sends the retained message after starting the worker.
+    pub fn init_takes_config_third(self) -> bool {
+        matches!(self, Self::Z63WorkerV1)
+    }
+    /// Whether this family's send entry takes a message object rather
+    /// than a bit pattern -- `(id, message)`, where the kernel links the
+    /// message into the flag and the worker body hands the message's
+    /// +0x10 field to the callback. Such a family cannot be driven
+    /// through the mask-shaped `flag_set` member at all: the bindings
+    /// publish `flag_wake` (and refuse the mask contract) instead, and
+    /// core owns the message (services.h).
+    pub fn wake_takes_message(self) -> bool {
         matches!(self, Self::Z63WorkerV1)
     }
 }

@@ -23,8 +23,9 @@ const POINTERS_OFF: u64 = ITEMS_OFF + 44 * 0x2c; /* 0x8f0 */
 const TABLE_OFF: u64 = POINTERS_OFF + 44 * 8; /* 0xa10 */
 const LAYOUT_OFF: u64 = TABLE_OFF + 7 * 0x20; /* 0xaf0 */
 const CALL_OFF: u64 = LAYOUT_OFF + 48; /* 0xb20 */
-const MODULE_SIZE: usize = 0x20400;
-const RAM_FILE_OFF: usize = 0x20000;
+// Keep the synthetic XIP large enough for the ownership-aware core; RAM stays separate.
+const MODULE_SIZE: usize = 0x40400;
+const RAM_FILE_OFF: usize = 0x40000;
 /* The NLoader page's templates (XIP) and its window-table slots (RAM). */
 const PAGE_ITEM_OFF: u64 = 0x0e00;
 const PAGE_TABLE_OFF: u64 = 0x0ec0;
@@ -329,6 +330,7 @@ fn complete_menu_package_matches_independently_derived_content() {
     profile.checks.package_sha256 = Some(sha256(&stock));
     profile.checks.module_sha256 = Some(sha256(&payload));
     profile.memory = Memory {
+        native_ram: Vec::new(),
         xip_base: Some(XIP_BASE),
         module_size: Some(payload.len() as u64),
         segments: vec![
@@ -444,6 +446,7 @@ fn complete_menu_package_matches_independently_derived_content() {
             row_hide: None,
             row_hide_stock: Vec::new(),
             selected_offset: Some(0x32),
+            scroll_offset: None,
             viewport_bottom: None,
             row_words: Vec::new(),
             style_page: None,

@@ -204,6 +204,8 @@ struct nlr_menu_page {
      * `menu.page.rows.widget_enable_inverted`): the core passes 1 to grey
      * a row instead of 0. */
     uint32_t widget_enable_inverted;
+    /* Zero disables viewport handling for families without this contract. */
+    uint32_t scroll_offset;
 };
 
 /* An item record of the firmware's menu pages, and the two words of it a

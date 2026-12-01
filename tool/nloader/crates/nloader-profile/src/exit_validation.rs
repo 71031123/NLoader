@@ -3,6 +3,9 @@ use crate::validation::{hash_matches, valid_hash};
 use crate::{sha256, ExecutionBody, IssueKind, Profile, TaskFamily, ValidationReport};
 use std::collections::BTreeSet;
 
+#[path = "z63_exit_validation.rs"]
+mod z63_exit_validation;
+
 // Complete C3.11 family spans, not entry-only evidence. Addresses and hashes
 // remain profile data; these lengths describe the adapter's audited ABI.
 const REQUIRED_BODIES: &[(&str, u32)] = &[
@@ -33,6 +36,21 @@ fn instructions_match(bytes: &[u8], offset: usize, expected: &[u32]) -> bool {
 
 impl Profile {
     pub(crate) fn validate_exit(&self, report: &mut ValidationReport) {
+        if self.services.exit.is_none() {
+            return;
+        }
+        match self.abi.task {
+            Some(TaskFamily::Z8WorkerV1) => self.validate_z8_exit(report),
+            Some(TaskFamily::Z63WorkerV1) => self.validate_z63_exit(report),
+            _ => report.add(
+                "abi.task",
+                IssueKind::Unsupported,
+                "unsupported exit task family",
+            ),
+        }
+    }
+
+    fn validate_z8_exit(&self, report: &mut ValidationReport) {
         let Some(exit) = &self.services.exit else {
             return;
         };
@@ -148,9 +166,9 @@ impl Profile {
             ("terminate", exit.terminate),
             ("restart", exit.restart),
         ] {
-            if !self
+            if self
                 .exit_body(name)
-                .is_some_and(|body| body.address == address)
+                .is_none_or(|body| body.address != address)
             {
                 report.add(
                     format!("services.exit.{name}"),
@@ -167,9 +185,9 @@ impl Profile {
                 );
             }
         }
-        if !self
+        if self
             .exit_body("worker_init")
-            .is_some_and(|body| Some(body.address) == self.services.worker_init)
+            .is_none_or(|body| Some(body.address) != self.services.worker_init)
         {
             report.add(
                 "services.worker_init",
@@ -198,6 +216,21 @@ impl Profile {
     }
 
     pub(crate) fn validate_exit_bytes(&self, module: &[u8], report: &mut ValidationReport) {
+        if self.services.exit.is_none() {
+            return;
+        }
+        match self.abi.task {
+            Some(TaskFamily::Z8WorkerV1) => self.validate_z8_exit_bytes(module, report),
+            Some(TaskFamily::Z63WorkerV1) => self.validate_z63_exit_bytes(module, report),
+            _ => report.add(
+                "abi.task",
+                IssueKind::Unsupported,
+                "unsupported exit task family",
+            ),
+        }
+    }
+
+    fn validate_z8_exit_bytes(&self, module: &[u8], report: &mut ValidationReport) {
         let Some(exit) = &self.services.exit else {
             return;
         };

@@ -493,6 +493,7 @@ mod tests {
     fn fixture() -> (Profile, Vec<u8>) {
         let mut p = Profile {
             memory: Memory {
+                native_ram: Vec::new(),
                 xip_base: Some(0x100000),
                 module_size: Some(8192),
                 segments: vec![MemorySegment {

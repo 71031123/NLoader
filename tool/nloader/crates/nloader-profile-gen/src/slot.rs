@@ -472,6 +472,7 @@ mod tests {
 
     fn memory(size: u64) -> Memory {
         Memory {
+            native_ram: Vec::new(),
             xip_base: Some(0x1000),
             module_size: Some(size),
             segments: vec![MemorySegment {

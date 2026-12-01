@@ -369,11 +369,14 @@ fn with_commit_observer(text: &str, module: &[u8]) -> String {
         .find(|l| l.trim_start().starts_with("\"submit\" ="))
         .map(|l| number(l.split_once('=').unwrap().1))
         .unwrap();
-    let without: String = text
-        .lines()
-        .filter(|l| *l != line)
-        .map(|l| format!("{l}\n"))
-        .collect();
+    let without: String =
+        text.lines()
+            .filter(|l| *l != line)
+            .fold(String::new(), |mut text, line| {
+                text.push_str(line);
+                text.push('\n');
+                text
+            });
     let p = toml_profile(&without);
     let stock: Vec<String> = sites
         .iter()

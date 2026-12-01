@@ -4,6 +4,9 @@
 
 #include "nlr/runtime.h"
 #include "nlr/time.h"
+#if NLR_HAS_NATIVE_CARD
+#include "nlr/native_card.h"
+#endif
 
 /* The generated bindings object wears the real name in every build (the
  * page and the runtime read it the same way). */
@@ -88,7 +91,7 @@ int nlr_api_program_cleanup(struct nlr_program_state *p)
     struct nlr_runtime *r = nlr_runtime_find(&nlr_services, 0);
     nlr_program_io_release(r);
     if (r && r->io.gfx_request) {
-        if (nlr_services.release(r->io.gfx_request) != NLR_OK)
+        if (nlr_release_owned(&nlr_services, r->io.gfx_request) != NLR_OK)
             return NLR_EXEC_RESTORE;
         r->io.gfx_request = 0;
         r->io.gfx_pixels = r->io.gfx_alpha = 0;
@@ -117,7 +120,7 @@ int nlr_api_program_cleanup(struct nlr_program_state *p)
         }
     for (uint32_t i = 0; i < NLR_APP_ALLOC_MAX; i++)
         if (p->api_allocation[i]) {
-            if (nlr_services.release(p->api_allocation[i]) != NLR_OK)
+            if (nlr_release_owned(&nlr_services, p->api_allocation[i]) != NLR_OK)
                 return NLR_EXEC_RESTORE;
             p->api_allocation[i] = 0;
         }
@@ -168,7 +171,7 @@ static void api_mem_free(void *block)
             return;
         }
     }
-    if (nlr_services.release(block) == NLR_OK && p)
+    if (nlr_release_owned(&nlr_services, block) == NLR_OK && p)
         p->api_allocation[slot] = 0;
     service_end(p);
 }
@@ -816,6 +819,8 @@ void nlr_program_io_install(struct nlr_runtime *r)
     const struct nlr_program_services *ps = program_services();
     if (!r || nlr_services.input || !ps || !ps->input_slot || !ps->input_original || r->io.hooked)
         return;
+    if (nlr_services.exit && nlr_services.exit->input_callback == ps->input_slot)
+        return;
     void (*current)(void *) =
         __atomic_load_n(ps->input_slot, __ATOMIC_ACQUIRE);
     if (current == nlr_program_input) {
@@ -824,8 +829,9 @@ void nlr_program_io_install(struct nlr_runtime *r)
     }
     if (current != ps->input_original)
         return;
-    __atomic_store_n(ps->input_slot, nlr_program_input, __ATOMIC_RELEASE);
-    r->io.hooked = 1;
+    if (__atomic_compare_exchange_n(ps->input_slot, &current, nlr_program_input,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        r->io.hooked = 1;
 }
 
 int nlr_program_io_wanted(void)
@@ -1180,6 +1186,38 @@ static void packed_to_rgba(const struct nlr_program_io *io, uint8_t *out)
 }
 #endif
 
+#if !NLR_HAS_GRAPHICS
+static int text_ui_present(void)
+{
+#if NLR_HAS_NATIVE_CARD
+    struct nlr_program_state *p = service_begin();
+    struct nlr_runtime *r = nlr_runtime_find(&nlr_services, 0);
+    if (!p || !r || &r->load.program != p || caller_is_service(r) ||
+        __atomic_load_n(&r->load.state, __ATOMIC_ACQUIRE) == 0 ||
+        !r->text_present_redraw || !r->native_card || !r->load.svc ||
+        !r->load.svc->native_card) {
+        service_end(p);
+        return -NLR_API_ENOSYS;
+    }
+    const struct nlr_native_card_menu *menu = &r->load.svc->native_card->menu;
+    if (!menu->callee || !menu->wake_mask || !menu->loader_window ||
+        !menu->current_window || !menu->gui_state ||
+        (!menu->wake_flag_set &&
+         !(r->load.svc->gui_mask_capable && r->load.svc->flag_set))) {
+        service_end(p);
+        return -NLR_API_ENOSYS;
+    }
+    __atomic_store_n(&r->text_present_pending, 1u, __ATOMIC_RELEASE);
+    nlr_native_card_wake(r);
+    screen_activity(r);
+    service_end(p);
+    return 0;
+#else
+    return -NLR_API_ENOSYS;
+#endif
+}
+#endif
+
 static int api_ui_present(void)
 {
     if (!api4_foreground()) return -NLR_API_ENOSYS;
@@ -1201,7 +1239,10 @@ static int api_ui_present(void)
     service_end(p);
     return result == 0 ? 0 : result == NLR_GRAPHICS_BUSY ? -NLR_API_EBUSY : -NLR_API_EIO;
 #else
-    return native_ui_present();
+    struct nlr_runtime *r = nlr_runtime_find(&nlr_services, 0);
+    if (r && __atomic_load_n(&r->io.gfx_active, __ATOMIC_ACQUIRE))
+        return native_ui_present();
+    return text_ui_present();
 #endif
 }
 
@@ -2509,7 +2550,7 @@ struct platform_task {
     uint32_t index;
 };
 
-static void platform_task_run(void *self, uint32_t events)
+static void platform_task_run(void *self, uintptr_t events)
 {
     struct platform_task *t = self;
     (void)events;
@@ -2915,7 +2956,7 @@ static int table_put_back(struct nlr_platform *plat, uint32_t slot)
     if (result != NLR_OK)
         return result;
     __atomic_store_n(&plat->tables[slot].used, 0u, __ATOMIC_RELEASE);
-    if (nlr_services.release(plat->tables[slot].request) == NLR_OK)
+    if (nlr_release_owned(&nlr_services, plat->tables[slot].request) == NLR_OK)
         plat->tables[slot].request = 0;
     plat->tables[slot].keep = 0;
     return NLR_OK;

@@ -6,6 +6,9 @@
 #include <string.h>
 
 #include "nlr/stage0.h"
+
+struct nlr_owner_book *nlr_owner_book_find(const struct nlr_services *services)
+{ (void)services; return 0; }
 #include "nlr/load.h"
 
 static int failures;

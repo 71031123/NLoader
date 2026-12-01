@@ -69,6 +69,7 @@ struct nlr_native_card_runtime {
     struct nlr_card_state boot_proposal;
     /* The card task: the only task that takes the request below. */
     struct nlr_worker card_worker;
+    struct nlr_wake_message card_wake;
     struct nlr_task_config card_task;
     uint32_t card_task_started;
     uint32_t served;          /* observation only: tickets served */

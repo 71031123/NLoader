@@ -118,6 +118,10 @@ pub(crate) const CORE_HEADERS: &[(&str, &str)] = &[
         include_str!("../../../../../core/include/nlr/exec.h"),
     ),
     (
+        "z63_cacheable.h",
+        include_str!("../../../../../core/include/nlr/z63_cacheable.h"),
+    ),
+    (
         "api.h",
         include_str!("../../../../../core/include/nlr/api.h"),
     ),

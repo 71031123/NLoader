@@ -16,6 +16,7 @@ fn fixture() -> (Profile, Vec<u8>, Vec<u8>) {
     profile.identity.stock_pkg = Some("synthetic.bin".into());
     profile.identity.eg_module = Some("synthetic.bi".into());
     profile.memory = Memory {
+        native_ram: Vec::new(),
         xip_base: Some(4096),
         module_size: Some(8192),
         segments: vec![
@@ -483,6 +484,7 @@ fn own_page_fixture() -> (Profile, Vec<u8>, Vec<u8>) {
         row_hide: None,
         row_hide_stock: Vec::new(),
         selected_offset: Some(0x32),
+        scroll_offset: None,
         viewport_bottom: None,
         row_words: Vec::new(),
         style_page: None,
@@ -1058,4 +1060,85 @@ fn private_caution_text_takes_exactly_the_family_status_token() {
         .unwrap()
         .text_format = 5;
     assert!(private_issue(&bad));
+}
+
+#[test]
+fn z63_confirmation_list_rejects_incomplete_refresh_contracts() {
+    let (mut profile, _, _) = own_page_fixture();
+    profile.identity.model = "z6iii".into();
+    profile.identity.firmware = "2.00".into();
+    profile.abi.ui = Some(UiFamily::Z63MenuV1);
+    let page = profile.menu.page.as_mut().unwrap();
+    page.template_window = 0x31d;
+    page.style_page = Some(OWN_TEMPLATE_PAGE);
+    page.dynamic_rows = true;
+    page.scroll_offset = Some(0x58);
+    page.row_slots = (210..274).collect();
+    page.item_slot = 210;
+    page.item_id = 0x5000;
+    page.rebuild = Some(MenuRebuild {
+        rebuild: 4096,
+        rebuild_stock: vec![1; 16],
+        present: 4112,
+        present_stock: vec![2; 16],
+        present_source: 4128,
+        present_source_stock: vec![3; 16],
+        present_args: [3, 7],
+    });
+    let events = profile.menu.events.as_mut().unwrap();
+    events.nav_first = 0x712;
+    events.nav_back = 0x713;
+    events.nav_reenter = 0x71c;
+    events.nav_last = 0x71d;
+    assert!(!has_issue(
+        &profile.validate(BuildMode::Marker),
+        "menu.page.rebuild"
+    ));
+    for mutation in 0..9 {
+        let mut p = profile.clone();
+        let page = p.menu.page.as_mut().unwrap();
+        match mutation {
+            0 => page.dynamic_rows = false,
+            1 => {
+                page.row_slots.pop();
+            }
+            2 => page.rebuild = None,
+            3 => page.scroll_offset = None,
+            4 => page.scroll_offset = Some(0x32),
+            5 => p.menu.events.as_mut().unwrap().nav_first = 0x68c,
+            6 => page.rebuild.as_mut().unwrap().present_stock.truncate(12),
+            7 => page.rebuild.as_mut().unwrap().present_args = [1, 2],
+            _ => p.identity.firmware = "other".into(),
+        }
+        let r = p.validate(BuildMode::Marker);
+        assert!(
+            r.issues.iter().any(|i| i.field.starts_with("menu.page")),
+            "mutation {mutation}: {r:?}"
+        );
+        if mutation <= 5 {
+            assert!(
+                has_issue(&r, "menu.page.rebuild"),
+                "mutation {mutation}: {r:?}"
+            );
+        }
+        if mutation == 6 {
+            assert!(has_issue(&r, "menu.page.rebuild.present"));
+        }
+        if mutation == 7 {
+            assert!(has_issue(&r, "menu.page.rebuild.present_args"));
+        }
+    }
+}
+
+#[test]
+fn scroll_offset_is_never_inferred_for_legacy_menu_families() {
+    let (mut profile, _, _) = own_page_fixture();
+    assert_eq!(profile.menu.page.as_ref().unwrap().scroll_offset, None);
+    profile.menu.page.as_mut().unwrap().scroll_offset = Some(0x58);
+    assert!(has_issue(
+        &profile.validate(BuildMode::Marker),
+        "menu.page.scroll_offset"
+    ));
+    let restored = Profile::from_toml(&profile.to_toml().unwrap()).unwrap();
+    assert_eq!(restored.menu.page.unwrap().scroll_offset, Some(0x58));
 }

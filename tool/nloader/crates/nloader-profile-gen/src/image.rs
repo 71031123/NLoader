@@ -174,6 +174,7 @@ pub(crate) fn apply(discovery: &mut Discovery, image: &MatchedFirmware) -> Resul
     profile.checks.package_sha256 = Some(image.report.package_sha256.clone());
     profile.checks.module_sha256 = Some(image.report.eg_payload_sha256.clone());
     profile.memory = Memory {
+        native_ram: Vec::new(),
         xip_base: image.source_profile.memory.xip_base,
         module_size: image.source_profile.memory.module_size,
         segments: image.source_profile.memory.segments.clone(),

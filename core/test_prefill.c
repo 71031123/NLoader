@@ -54,8 +54,13 @@ static _Alignas(4096) struct {
     struct nlr_menu_prefill prefill;
 } prefill_container;
 
+#ifdef __MACH__
 __asm__(".globl _nlr_menu_prefill\n"
         ".set _nlr_menu_prefill, _prefill_container+256\n");
+#else
+__asm__(".globl nlr_menu_prefill\n"
+        ".set nlr_menu_prefill, prefill_container+256\n");
+#endif
 extern const struct nlr_menu_prefill nlr_menu_prefill;
 
 /* This mock checks the delegation contract, not the vendor's text format.
@@ -97,6 +102,21 @@ static void mock_text_store(const char *text, uint32_t slot, uint32_t style)
 /* Naked mock of the original callee: captures x0-x17 (all of them, not only
  * the ABI argument registers, because the trampoline promises full
  * preservation) and returns to the trampoline's restored link register. */
+#if defined(__x86_64__) && !defined(__MACH__)
+__attribute__((naked)) static void mock_stock_callee(void)
+{
+    __asm__ volatile("movq %rdi, captured(%rip)\n\t"
+                     "movq %rsi, captured+8(%rip)\n\t"
+                     "movq %rdx, captured+16(%rip)\n\t"
+                     "movq %rcx, captured+24(%rip)\n\t"
+                     "movq %r8, captured+32(%rip)\n\t"
+                     "movq %r9, captured+40(%rip)\n\t"
+                     "movq %r10, captured+48(%rip)\n\t"
+                     "movq %rax, captured+56(%rip)\n\t"
+                     "movq %r11, captured+64(%rip)\n\t"
+                     "ret\n\t");
+}
+#else
 __attribute__((naked)) static void mock_stock_callee(void)
 {
     __asm__ volatile("adrp x19, _captured@PAGE\n\t"
@@ -112,6 +132,8 @@ __attribute__((naked)) static void mock_stock_callee(void)
                      "stp x16, x17, [x19, #128]\n\t"
                      "ret\n\t");
 }
+
+#endif
 
 int main(void)
 {
@@ -152,6 +174,28 @@ int main(void)
      * outputs read the registers back after the round trip. x17 is the
      * documented intra-procedural scratch: the callee receives the branch
      * target in it, so only x0-x16 are asserted unchanged after the call. */
+#if defined(__x86_64__) && !defined(__MACH__)
+    register unsigned long r0 asm("rdi") = args[0];
+    register unsigned long r1 asm("rsi") = args[1];
+    register unsigned long r2 asm("rdx") = args[2];
+    register unsigned long r3 asm("rcx") = args[3];
+    register unsigned long r4 asm("r8") = args[4];
+    register unsigned long r5 asm("r9") = args[5];
+    register unsigned long r6 asm("r10") = args[6];
+    register unsigned long r7 asm("rax") = args[7];
+    __asm__ volatile("call nlr_menu_prefill_trampoline"
+        : "+D"(r0), "+S"(r1), "+d"(r2), "+c"(r3), "+r"(r4),
+          "+r"(r5), "+r"(r6), "+a"(r7)
+        : : "r11", "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3",
+            "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+            "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+    for (unsigned n = 0; n < 8; n++)
+        CHECK(captured[n] == args[n]);
+    CHECK(captured[8] == (unsigned long)(uintptr_t)mock_stock_callee);
+    CHECK(r0 == args[0]); CHECK(r1 == args[1]); CHECK(r2 == args[2]);
+    CHECK(r3 == args[3]); CHECK(r4 == args[4]); CHECK(r5 == args[5]);
+    CHECK(r6 == args[6]); CHECK(r7 == args[7]);
+#else
     register unsigned long r0 asm("x0") = args[0];
     register unsigned long r1 asm("x1") = args[1];
     register unsigned long r2 asm("x2") = args[2];
@@ -204,6 +248,8 @@ int main(void)
     CHECK(r14 == args[14]);
     CHECK(r15 == args[15]);
     CHECK(r16 == args[16]); /* x17 is the documented sacrifice */
+
+#endif
 
     const uint8_t *descriptor =
         descriptors + (size_t)TEST_SLOT * DESCRIPTOR_STRIDE;

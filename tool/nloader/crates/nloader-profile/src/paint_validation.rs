@@ -358,6 +358,7 @@ mod tests {
     fn fixture() -> Profile {
         let mut p = Profile::draft("Z8", "3.11");
         p.memory = Memory {
+            native_ram: Vec::new(),
             xip_base: Some(0x1000),
             module_size: Some(0x21000),
             segments: vec![
@@ -395,6 +396,7 @@ mod tests {
             row_hide: None,
             row_hide_stock: vec![],
             selected_offset: None,
+            scroll_offset: None,
             viewport_bottom: None,
             row_words: Vec::new(),
             style_page: None,

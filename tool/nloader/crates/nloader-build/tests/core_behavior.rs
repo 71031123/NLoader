@@ -23,6 +23,22 @@ const CONFIGS: &[(&str, bool)] = &[("-O0", false), ("-O1", true), ("-Os", false)
 const DEFAULT_CARD_ROOT: &str = r"B:\NLOADER\";
 const ALTERNATE_CARD_ROOT: &str = r"A:\CUSTOM_LOADER\FILES\";
 
+#[test]
+#[ignore = "requires clang and sanitizer runtime"]
+fn z63_cacheable_predicate_passes_synthetic_fault_matrix() {
+    for (optimization, sanitizer) in CONFIGS {
+        assert_compiles_and_runs(
+            ("", "z63-cacheable"),
+            &["test_z63_cacheable.c"],
+            "test_z63_cacheable",
+            optimization,
+            *sanitizer,
+            "z63 cacheable tests passed",
+            DEFAULT_CARD_ROOT,
+        );
+    }
+}
+
 /// The loader/page ladder: the page, directory, load and probe layers plus
 /// the api table and the worker-frame context assembly they link against.
 const TEST_CORE_SOURCES: &[&str] = &[

@@ -28,6 +28,7 @@ fn u64_at(bytes: &mut [u8], offset: usize, value: u64) {
 fn fixture() -> (Profile, Vec<u8>) {
     let mut profile = Profile::draft("injected-test", "test");
     profile.memory = Memory {
+        native_ram: Vec::new(),
         module_size: Some(0x1000),
         xip_base: Some(XIP),
         segments: vec![

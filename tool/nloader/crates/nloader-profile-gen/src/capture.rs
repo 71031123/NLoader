@@ -306,6 +306,7 @@ mod tests {
             let payload = vec![0; 0x1000];
             let mut source_profile = Profile::draft("Z8", "3.11");
             source_profile.memory = nloader_profile::Memory {
+                native_ram: Vec::new(),
                 module_size: Some(0x1000),
                 xip_base: Some(0x8000),
                 segments: vec![

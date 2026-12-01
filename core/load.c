@@ -106,7 +106,7 @@ static int unspill(struct nlr_load *l)
     if (__atomic_load_n(&l->spill_uncertain, __ATOMIC_ACQUIRE))
         return NLR_EXEC_RESTORE;
     if (!l->spill_request) return NLR_OK;
-    if (!l->svc->release || l->svc->release(l->spill_request) != NLR_OK) {
+    if (!l->svc->release || nlr_owner_release(&l->spill_owners, l->svc->release, l->spill_request) != NLR_OK) {
         spill_restore_home(l);
         __atomic_store_n(&l->spill_uncertain, 1u, __ATOMIC_RELEASE);
         nlr_trace_record(l, 'b', -1);
@@ -135,8 +135,14 @@ static int spill(struct nlr_load *l, uint32_t bytes)
      * smaller node while mapping the whole span over memory it still calls
      * free: where the loader can read its books, it is granted whole
      * (nlr_alloc_whole). */
-    void *request = nlr_alloc_whole(l->svc, lines + NLR_CACHE_LINE);
-    if (!request) return NLR_NOT_READY;
+    void *request = nlr_alloc_whole_book(l->svc, &l->spill_owners, lines + NLR_CACHE_LINE);
+    if (!request) {
+        if (l->spill_owners.halted) {
+            __atomic_store_n(&l->spill_uncertain, 1u, __ATOMIC_RELEASE);
+            return NLR_EXEC_RESTORE;
+        }
+        return NLR_NOT_READY;
+    }
     l->home_arena = l->arena;
     l->home_capacity = l->capacity;
     l->spill_request = request;
@@ -821,7 +827,7 @@ static int attempt(struct nlr_load *l)
     return complete_attempt(l, result);
 }
 
-void nlr_load_event(void *self, uint32_t events)
+static void load_mask_event(void *self, uint32_t mask)
 {
     struct nlr_load *l = self;
     if (!l)
@@ -835,7 +841,7 @@ void nlr_load_event(void *self, uint32_t events)
     }
 #if defined(NLR_STAGE_PREPARE_ONLY) || defined(NLR_STAGE_EXEC)
     uint32_t stopped = 3;
-    if ((events & NLR_LOAD_STOP_EVENT) &&
+    if ((mask & NLR_LOAD_STOP_EVENT) &&
         __atomic_compare_exchange_n(&l->state, &stopped, 2, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         extern const struct nlr_exec_services nlr_exec_services;
@@ -853,7 +859,7 @@ void nlr_load_event(void *self, uint32_t events)
     }
 #endif
     uint32_t expected = 1;
-    if (!(events & NLR_LOAD_RUN_EVENT) ||
+    if (!(mask & NLR_LOAD_RUN_EVENT) ||
         !__atomic_compare_exchange_n(&l->state, &expected, 2, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
@@ -861,11 +867,23 @@ void nlr_load_event(void *self, uint32_t events)
     continue_autoload(l);
 }
 
+void nlr_load_event(void *self, uintptr_t events)
+{
+    struct nlr_load *l = self;
+    if (!l || !l->svc) return;
+    uint32_t mask = nlr_wake_take(l->svc, &l->worker, &l->wake, events);
+    if (!mask) return;
+    load_mask_event(self, mask);
+    nlr_wake_finish(l->svc, &l->worker, &l->wake);
+}
+
 int nlr_load_now(struct nlr_load *l)
 {
     if (!l || !l->svc || l->probe_mode || l->program_mode)
         return NLR_NOT_READY;
-    if (__atomic_load_n(&l->spill_uncertain, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
+    struct nlr_owner_book *owners = nlr_owner_book_find(l->svc);
+    if ((owners && __atomic_load_n(&owners->halted, __ATOMIC_ACQUIRE)) ||
+        __atomic_load_n(&l->spill_uncertain, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&l->state, &expected, 2, 0,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
@@ -886,6 +904,7 @@ int nlr_load_init(struct nlr_load *l, const struct nlr_services *svc,
         task->priority == 0 || task->priority > 256 || task->stack_bytes == 0 ||
         task->stack_bytes > UINT32_MAX - 15)
         return NLR_NOT_READY;
+    if (!nlr_worker_wake_ready(svc)) return NLR_NOT_READY;
     if (l->ready)
         return NLR_BUSY;
     l->svc = svc;
@@ -903,6 +922,7 @@ int nlr_load_init(struct nlr_load *l, const struct nlr_services *svc,
     l->program_mode = l->program_attempted = 0;
     l->chunk_read = 0;
     l->worker_stack_lo = l->worker_stack_hi = 0;
+    nlr_wake_init(&l->wake, &l->worker);
     l->stage = 'I';
     /* Called once from initialized task context; the caller publishes the
      * ready flag afterwards. worker_init cannot report a kernel failure
@@ -910,7 +930,8 @@ int nlr_load_init(struct nlr_load *l, const struct nlr_services *svc,
     uint32_t mask = NLR_LOAD_RUN_EVENT;
     if (svc->exit)
         mask |= NLR_LOAD_STOP_EVENT;
-    svc->worker_init(&l->worker, nlr_load_event, mask, &l->task);
+    if (!l->bootstrap_registered)
+        svc->worker_init(&l->worker, nlr_load_event, mask, &l->task);
     /* Ids must be discoverable by the family scan: zero, or an id beyond the
      * registry scan range, can never be found again — the same failure class
      * as a kernel object that was never created. */
@@ -931,7 +952,9 @@ int nlr_load_enqueue_once(struct nlr_load *l)
 {
     if (!l || !l->svc)
         return NLR_NOT_READY;
-    if (__atomic_load_n(&l->spill_uncertain, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
+    struct nlr_owner_book *owners = nlr_owner_book_find(l->svc);
+    if ((owners && __atomic_load_n(&owners->halted, __ATOMIC_ACQUIRE)) ||
+        __atomic_load_n(&l->spill_uncertain, __ATOMIC_ACQUIRE)) return NLR_EXEC_RESTORE;
     if (!__atomic_load_n(&l->ready, __ATOMIC_ACQUIRE))
         return NLR_NOT_READY;
     uint32_t expected = 0;
@@ -940,8 +963,8 @@ int nlr_load_enqueue_once(struct nlr_load *l)
         nlr_trace_record(l, 'Q', NLR_BUSY);
         return NLR_BUSY;
     }
-    int32_t r = l->svc->flag_set(
-        l->worker.opaque + NLR_WORKER_FLAG_OFFSET, 1);
+    int32_t r = nlr_worker_wake(l->svc, &l->worker, &l->wake,
+                                NLR_LOAD_RUN_EVENT);
     if (r != 0) {
         nlr_trace_record(l, 'Q', NLR_IO);
         __atomic_store_n(&l->state, 0, __ATOMIC_RELEASE);

@@ -2,6 +2,7 @@ use nloader_profile::*;
 
 fn memory() -> Memory {
     Memory {
+        native_ram: Vec::new(),
         xip_base: Some(4096),
         module_size: Some(512),
         segments: vec![

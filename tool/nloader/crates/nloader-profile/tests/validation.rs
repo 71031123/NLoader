@@ -10,6 +10,7 @@ fn fixture() -> (Profile, Vec<u8>, Vec<u8>) {
     profile.checks.package_sha256 = Some(sha256(&package));
     profile.checks.module_sha256 = Some(sha256(&module));
     profile.memory = Memory {
+        native_ram: Vec::new(),
         segments: vec![MemorySegment {
             file_offset: 0,
             runtime_start: 4096,

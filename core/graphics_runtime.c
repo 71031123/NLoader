@@ -64,7 +64,7 @@ static int32_t allocate_source(void *context, uint32_t bytes, void **out)
     return *out ? NLR_OK : NLR_NOT_READY;
 }
 static int32_t release_source(void *context, void *allocation)
-{ (void)context; return nlr_services.release(allocation); }
+{ (void)context; return nlr_release_owned(&nlr_services, allocation); }
 static int32_t clean_source(void *context, void *pixels, uint32_t bytes)
 {
     (void)context;

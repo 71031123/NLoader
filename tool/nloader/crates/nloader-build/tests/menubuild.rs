@@ -204,6 +204,7 @@ fn own_page_payload() -> Vec<u8> {
 fn own_page_spec() -> MenuSpec {
     MenuSpec {
         own_page: Some(OwnPageSpec {
+            ui_family: nloader_profile::UiFamily::Z8MenuV1,
             window_id: OWN_WINDOW_ID,
             window_record_offset: HOLE_WINDOW_OFF,
             page_record_address: XIP_BASE + HOLE_PAGE_OFF,
@@ -232,6 +233,7 @@ fn own_page_spec() -> MenuSpec {
             row_hide: 0,
             page_refresh: 0,
             selected_offset: 0x32,
+            scroll_offset: 0,
             viewport_bottom: None,
             row_words: Vec::new(),
             style_page_offset: None,
@@ -1013,4 +1015,134 @@ fn optional_physical_exit_adds_only_guarded_exec_release_before_terminator() {
     spec.own_page.as_mut().unwrap().row_action = false;
     let diagnostic = render_menu_source(&build_menu_data(&spec, &payload).unwrap());
     assert!(!diagnostic.contains("nlr_page_exit_action"));
+}
+
+// Independently construct the old generator's expected bytes: only the title
+// slot/type and the ordinary page pointers/count/flags/layout may change.
+fn audit_style_policy(ui: nloader_profile::UiFamily, window: u32, styled: bool, special: bool) {
+    use nloader_build::menubuild::own_page_elements;
+    let mut payload = own_page_payload();
+    let mut spec = own_page_spec();
+    let page = spec.own_page.as_mut().unwrap();
+    page.ui_family = ui;
+    page.template_window = window;
+    page.style_page_offset = styled.then_some(0x1800);
+    let mut style = vec![0xacu8; 0x50];
+    style[0..4].copy_from_slice(&0x80001002u32.to_le_bytes());
+    payload[0x1800..0x1850].copy_from_slice(&style);
+    let stock_elements = [
+        element(2, 17, 30),
+        element(8, 18, 31),
+        element(1, 1085, 0x15ad),
+        vec![0; 0x44],
+    ]
+    .concat();
+    payload[TEMPLATE_ELEMENT_OFF as usize..TEMPLATE_ELEMENT_OFF as usize + stock_elements.len()]
+        .copy_from_slice(&stock_elements);
+    let mut title = element(1, 1085, 0x15ad);
+    title[..4].copy_from_slice(&page.title_slot.to_le_bytes());
+    title[4..8].copy_from_slice(&nloader_profile::MENU_ELEMENT_SLOT_TEXT.to_le_bytes());
+    let expected_elements = if special {
+        [title, vec![0; 0x44]].concat()
+    } else {
+        [element(2, 17, 30), element(8, 18, 31), title, vec![0; 0x44]].concat()
+    };
+    let expected_count = page.row_slots.len().max(1) as u16;
+    let mut expected_page =
+        payload[TEMPLATE_PAGE_OFF as usize..TEMPLATE_PAGE_OFF as usize + 0x50].to_vec();
+    if styled {
+        expected_page[..4].copy_from_slice(&style[..4]);
+        expected_page[0x40..0x48].copy_from_slice(&style[0x40..0x48]);
+    }
+    if special {
+        expected_page[0x22..0x34].copy_from_slice(&style[0x22..0x34]);
+        expected_page[0x48..0x50].copy_from_slice(&style[0x48..0x50]);
+    }
+    for (offset, address) in [(8, 0x11110000u64), (0x10, 0x22220000), (0x18, 0x33330000)] {
+        expected_page[offset..offset + 8].copy_from_slice(&address.to_le_bytes());
+    }
+    expected_page[0x20..0x22].copy_from_slice(&expected_count.to_le_bytes());
+    let elements = own_page_elements(&spec, spec.own_page.as_ref().unwrap(), &payload).unwrap();
+    assert_eq!(
+        elements, expected_elements,
+        "full elements including title and terminator"
+    );
+    let (_, _, actual_page) = own_page_record_patch(
+        spec.own_page.as_ref().unwrap(),
+        &payload,
+        0x11110000,
+        0x22220000,
+        0x33330000,
+    )
+    .unwrap();
+    assert_eq!(
+        actual_page, expected_page,
+        "full page including rectangles and tail"
+    );
+}
+
+#[test]
+fn z63_31d_style_uses_audited_list_transformation() {
+    audit_style_policy(nloader_profile::UiFamily::Z63MenuV1, 0x31d, true, true);
+}
+#[test]
+fn z8_style_retains_all_legacy_element_and_page_bytes() {
+    audit_style_policy(nloader_profile::UiFamily::Z8MenuV1, 0x31d, true, false);
+}
+#[test]
+fn z63_non31d_style_retains_all_legacy_element_and_page_bytes() {
+    audit_style_policy(nloader_profile::UiFamily::Z63MenuV1, 0x31e, true, false);
+}
+#[test]
+fn z63_31d_without_style_retains_all_legacy_element_and_page_bytes() {
+    audit_style_policy(nloader_profile::UiFamily::Z63MenuV1, 0x31d, false, false);
+}
+#[test]
+fn z63_viewport_checks_the_adopted_style_rectangles() {
+    let mut payload = own_page_payload();
+    let mut spec = own_page_spec();
+    let page = spec.own_page.as_mut().unwrap();
+    page.ui_family = nloader_profile::UiFamily::Z63MenuV1;
+    page.template_window = 0x31d;
+    page.style_page_offset = Some(0x1800);
+    page.viewport_bottom = Some(480);
+    for offset in [0x28, 0x30] {
+        payload[0x1800 + offset..0x1802 + offset].copy_from_slice(&480u16.to_le_bytes());
+    }
+    assert!(own_page_record_patch(page, &payload, 1, 2, 3).is_ok());
+    payload[0x1828] ^= 1;
+    assert!(own_page_record_patch(page, &payload, 1, 2, 3).is_err());
+}
+
+#[test]
+fn dynamic_rebuild_injects_page_count_stay_scroll_and_native_calls() {
+    let mut spec = own_page_spec();
+    let page = spec.own_page.as_mut().unwrap();
+    page.dynamic_rows = true;
+    page.scroll_offset = 0x58;
+    page.rebuild = Some(nloader_profile::MenuRebuild {
+        rebuild: 0x10041000,
+        rebuild_stock: vec![1; 16],
+        present: 0x10042000,
+        present_stock: vec![2; 16],
+        present_source: 0x10043000,
+        present_source_stock: vec![3; 16],
+        present_args: [3, 7],
+    });
+    spec.events.nav_first = 0x712;
+    let data = build_menu_data(&spec, &own_page_payload()).unwrap();
+    let table = data.page_table.as_ref().unwrap();
+    assert_eq!(table.page_count, XIP_BASE + HOLE_PAGE_OFF + 0x20);
+    assert_eq!(table.stay_next, 0x712);
+    assert_eq!(table.scroll_offset, 0x58);
+    let source = render_menu_source(&data);
+    for fragment in [
+        ".page_count = (uint16_t *)0x100010e0",
+        ".stay_next = 0x712",
+        ".scroll_offset = 88",
+        ".page_rebuild = (void (*)(uint32_t, uint32_t))0x10041000",
+        ".present = (void (*)(const void *, uint32_t, uint32_t))0x10042000",
+    ] {
+        assert!(source.contains(fragment), "{fragment}");
+    }
 }

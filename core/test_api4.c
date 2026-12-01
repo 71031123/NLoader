@@ -1,6 +1,9 @@
 /* Exercises the public ABI 4 boundary with the actual frame handoff and
  * time modules. Native services and runtime discovery are host fixtures. */
 #include "nlr/runtime.h"
+
+int nlr_release_owned(const struct nlr_services *services, void *request)
+{ return services->release(request); }
 #include <assert.h>
 #include <stddef.h>
 #include <setjmp.h>

@@ -54,6 +54,7 @@ fn fixture(directory: &Path) -> (BuildRequest, Vec<u8>) {
     profile.checks.package_sha256 = Some(sha256(&stock));
     profile.checks.module_sha256 = Some(sha256(&payload));
     profile.memory = Memory {
+        native_ram: Vec::new(),
         xip_base: Some(XIP_BASE),
         module_size: Some(MODULE_BYTES),
         segments: vec![MemorySegment {

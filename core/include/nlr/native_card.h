@@ -70,7 +70,9 @@ struct nlr_native_card_menu {
     void *(*current_window)(void);
     const void *loader_window;
     const volatile uint32_t *gui_state;
+    uint32_t gui_state_active;
     uint32_t menu_press_code;
+    int32_t (*wake_flag_set)(void *flag, uint32_t mask);
 };
 
 struct nlr_native_card_rpc {

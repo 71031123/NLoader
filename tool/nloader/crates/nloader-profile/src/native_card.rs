@@ -133,6 +133,8 @@ pub struct NativeCardMenu {
     pub callee: u64,
     pub wake_mask: u32,
     pub target_context_offset: u32,
+    #[serde(default)]
+    pub wake_flag_set: Option<u64>,
     pub worker_record: u64,
     pub worker_record_sha256: String,
     pub exit_menu: Option<NativeMenuExit>,
@@ -155,6 +157,8 @@ pub struct NativeMenuExit {
     pub dispatch: u64,
     pub current_window: u64,
     pub gui_state: u64,
+    #[serde(default)]
+    pub gui_state_active: Option<u32>,
     pub menu_press_code: u32,
     pub bodies: Vec<ExecutionBody>,
 }

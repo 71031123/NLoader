@@ -395,13 +395,33 @@ static void refresh_page(struct nlr_menu_nav *nav, struct nlr_runtime *r)
 {
     const struct nlr_menu_page *p = &nlr_menu_page;
     uint8_t kinds[ROW_KINDS_MAX];
+    if (r && p->page_rebuild && p->present && !r->text_present_redraw)
+        r->text_present_redraw = nlr_page_rebuild_outcome;
     if (p->page_rebuild && p->present && p->stay_next) {
         /* Rebuilt in place on a cleared layer: built at the view's own
          * length, as a window opened anew is. The entry runs inside the
          * rebuild and takes show_check; the window's widgets are new
          * after it, so nothing found before is used again. */
         const uint8_t *window = nav->window;
-        size_fresh(p, r, view_rows(p, r, kinds));
+        uint32_t rows = view_rows(p, r, kinds);
+        if (p->scroll_offset) {
+            uint16_t *scroll = (uint16_t *)((uint8_t *)nav->window + p->scroll_offset);
+            uint16_t *cursor = (uint16_t *)((uint8_t *)nav->window + p->selected_offset);
+            if (r && (r->detail_view || r->recovery_view || r->settings_view)) {
+                *scroll = 0;
+                if (*cursor >= rows) *cursor = 0;
+            } else {
+                int restore = r && !r->list_view && r->list_scroll_saved;
+                uint32_t absolute = restore ? r->list_cursor : (uint32_t)*scroll + *cursor;
+                if (absolute >= rows) absolute = rows ? rows - 1u : 0u;
+                uint32_t saved = restore ? r->list_scroll : *scroll;
+                if (saved > absolute) saved = absolute;
+                *scroll = (uint16_t)saved;
+                *cursor = (uint16_t)(absolute - saved);
+                if (restore) r->list_scroll_saved = 0;
+            }
+        }
+        size_fresh(p, r, rows);
         p->page_rebuild(*(const uint16_t *)window,
                         *(const uint16_t *)(window + NLR_MENU_WINDOW_ID));
         p->present(p->present_source, p->present_a, p->present_b);
@@ -1024,11 +1044,17 @@ static uint32_t show(const struct nlr_menu_page *p, void *container,
 
 static uint32_t selected_row(const struct nlr_menu_page *p, void *window)
 {
-    return *(const uint16_t *)((const uint8_t *)window + p->selected_offset);
+    uint32_t row = *(const uint16_t *)((const uint8_t *)window + p->selected_offset);
+    return row + (p->scroll_offset ? *(const uint16_t *)((const uint8_t *)window + p->scroll_offset) : 0u);
 }
 
 static void select_row(const struct nlr_menu_page *p, void *window, uint32_t row)
 {
+    if (p->scroll_offset) {
+        uint16_t *scroll = (uint16_t *)((uint8_t *)window + p->scroll_offset);
+        if (*scroll > row) *scroll = (uint16_t)row;
+        row -= *scroll;
+    }
     *(uint16_t *)((uint8_t *)window + p->selected_offset) = (uint16_t)row;
 }
 
@@ -1970,7 +1996,7 @@ static void details_meta(struct nlr_runtime *r, uint32_t index)
         meta_row(r, m, meta, "uses", "Uses: ");
         meta_row(r, m, meta, "description", "");
     }
-    svc->release(allocation);
+    nlr_release_owned(svc, allocation);
 }
 
 static void build_details(struct nlr_runtime *r, uint32_t index)
@@ -2743,6 +2769,10 @@ void nlr_page_row_action(struct nlr_menu_nav *nav)
         if (row >= r->directory.count || row >= p->row_count)
             return;
         r->list_cursor = row;
+        if (p->scroll_offset) {
+            r->list_scroll = *(const uint16_t *)((const uint8_t *)nav->window + p->scroll_offset);
+            r->list_scroll_saved = 1;
+        }
         nlr_runtime_check(r, row);
         r->detail_view = 1;
         r->status_kept = 0;

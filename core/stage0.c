@@ -35,6 +35,7 @@ const struct nlr_card_store *nlr_file_store(void);
 struct stage0_state {
     struct nlr_worker worker; /* first: the registry hands out its address */
     struct nlr_task_config task;
+    struct nlr_owner_book owners;
     uint32_t phase;           /* NLR_STAGE0_* */
     uint32_t why;             /* NLR_STAGE0_WHY_* while stock */
     uint32_t turns;
@@ -181,7 +182,7 @@ void nlr_exec_resident_recheck(const struct nlr_exec_services *services)
     (void)services;
 }
 
-static void stage0_event(void *self, uint32_t events)
+static void stage0_event(void *self, uintptr_t events)
 {
     (void)self;
     (void)events;
@@ -281,7 +282,7 @@ static int stage0_input_ready(void)
 }
 
 /* The whole core file into whole owned cache lines. */
-static int stage0_read(void **request, uint8_t **file, uint32_t *bytes)
+static int stage0_read(struct stage0_state *s, void **request, uint8_t **file, uint32_t *bytes)
 {
     const struct nlr_services *svc = &nlr_services;
     *request = 0;
@@ -303,7 +304,7 @@ static int stage0_read(void **request, uint8_t **file, uint32_t *bytes)
     /* Where the model's heap books can be read, the block is granted whole
      * (the executor's own discipline); else the allocator is taken at its
      * word (nlr_alloc_whole). */
-    void *block = nlr_alloc_whole(svc, lines);
+    void *block = nlr_alloc_whole_book(svc, &s->owners, lines);
     if (!block) {
         result = NLR_NOT_READY;
         goto close;
@@ -351,7 +352,7 @@ static uint32_t stage0_start(struct stage0_state *s)
     void *request = 0;
     uint8_t *file = 0;
     uint32_t bytes = 0;
-    int result = stage0_read(&request, &file, &bytes);
+    int result = stage0_read(s, &request, &file, &bytes);
     uint32_t why = NLR_STAGE0_WHY_NONE;
     struct nlr_program_segments segments;
     if (result == NLR_NOT_READY)
@@ -379,8 +380,10 @@ static uint32_t stage0_start(struct stage0_state *s)
             why = NLR_STAGE0_WHY_START;
     }
     s->result = result;
-    if (request)
-        nlr_services.release(request);
+    if (request && nlr_owner_release(&s->owners, nlr_services.release, request) != NLR_OK) {
+        s->result = NLR_EXEC_RESTORE;
+        why = NLR_STAGE0_WHY_START;
+    }
     return why;
 }
 

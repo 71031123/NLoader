@@ -405,7 +405,7 @@ impl BundleCopy {
             && hi_hw == 1
             && lo_rd == self.register
             && hi_rd == self.register)
-            .then_some(u64::from(lo) | u64::from(hi) << 16)
+            .then_some(u64::from(lo) | (u64::from(hi) << 16))
     }
 
     /// The two words with their immediates set to build `end` (below
@@ -497,7 +497,7 @@ fn profile_integers(value: &toml::Value, path: String, each: &mut dyn FnMut(&str
 
 fn le(bytes: &[u8], at: usize, n: usize) -> Option<u64> {
     let b = bytes.get(at..at + n)?;
-    Some(b.iter().rev().fold(0u64, |v, &x| v << 8 | x as u64))
+    Some(b.iter().rev().fold(0u64, |v, &x| (v << 8) | x as u64))
 }
 
 /// CRC-32 (IEEE, reflected), as core's nlr_platform_crc32 computes it.

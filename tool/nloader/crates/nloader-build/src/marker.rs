@@ -488,7 +488,7 @@ fn build_inner(request: &BuildRequest, dev_core: Option<&Path>) -> Result<BuildR
     }
     sources.push((
         "bindings.c".into(),
-        bindings::generate(&profile, menu_enabled),
+        bindings::generate(&profile, menu_enabled)?,
     ));
     sources.push((
         "exec_bindings.c".into(),

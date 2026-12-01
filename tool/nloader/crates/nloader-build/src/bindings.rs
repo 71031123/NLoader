@@ -610,16 +610,22 @@ fn program_services(p: &nloader_profile::ProgramServices) -> String {
 /// The ABI 5 firmware-code channel for an execution build: the two windows
 /// from `services.code` and the execution family's own mapping and cache
 /// services, which core drives but never addresses itself. An incomplete
-/// declaration emits nothing, and core then reports -ENOSYS.
-fn code_services(profile: &Profile) -> String {
+/// native declaration emits nothing, and core then reports -ENOSYS. Derived
+/// predicates require separate alias qualification and are rejected here.
+fn code_services(profile: &Profile) -> Result<String, crate::Error> {
     let Some(code) = &profile.services.code else {
-        return String::new();
+        return Ok(String::new());
     };
     let exec = &profile.services.exec;
+    if exec.cacheable_strategy == nloader_profile::CacheableStrategy::Z63TranslateMairV1 {
+        return Err(crate::Error::Object(
+            "z63_translate_mair_v1 cannot provide the ABI5 writable-alias code channel: alias context, ownership and native cache maintenance are not qualified".into(),
+        ));
+    }
     let (Some(text_lo), Some(text_hi), Some(alias_lo), Some(alias_hi)) =
         (code.text_lo, code.text_hi, code.alias_lo, code.alias_hi)
     else {
-        return String::new();
+        return Ok(String::new());
     };
     let (Some(manager), Some(translate), Some(query), Some(cacheable), Some(invalidate)) = (
         exec.manager,
@@ -628,15 +634,15 @@ fn code_services(profile: &Profile) -> String {
         exec.cacheable,
         exec.icache_inval,
     ) else {
-        return String::new();
+        return Ok(String::new());
     };
     let Some(clean) = profile.services.dcache_clean else {
-        return String::new();
+        return Ok(String::new());
     };
     let writable = exec.flag_writable.unwrap_or(0);
     let executable = exec.flag_executable.unwrap_or(0);
     let unaligned = u32::from(code.unaligned_literals.unwrap_or(false));
-    format!(
+    Ok(format!(
         "\n#if defined(NLR_STAGE_EXEC)\n\
          /* The code window and the DRAM alias band its pages translate into;\n\
           * the mapping manager, the virtual-to-physical and permission\n\
@@ -652,17 +658,57 @@ fn code_services(profile: &Profile) -> String {
          \x20                             uint64_t *))0x{translate:x}UL,\n\
          \x20   .query = (int32_t (*)(void *, uint32_t *))0x{query:x}UL,\n\
          \x20   .cacheable = (uint32_t (*)(void *))0x{cacheable:x}UL,\n\
-         \x20   .clean = (void (*)(void *, uint32_t))0x{clean:x}UL,\n\
+         \x20   .clean = (void (*)(void *, uintptr_t))0x{clean:x}UL,\n\
          \x20   .invalidate = (void (*)(void *, uint64_t))0x{invalidate:x}UL,\n\
          \x20   .flag_writable = 0x{writable:x}U,\n\
          \x20   .flag_executable = 0x{executable:x}U,\n\
          \x20   .unaligned_literals = {unaligned}U,\n\
          }};\n#endif\n"
-    )
+    ))
+}
+
+fn task_exit_adapters(exit: &nloader_profile::ExitServices) -> String {
+    let mut output = String::new();
+    for (name, address) in [
+        ("suspend", exit.suspend),
+        ("resume", exit.resume),
+        ("terminate", exit.terminate),
+        ("restart", exit.restart),
+    ] {
+        output.push_str(&format!(
+            "static int32_t nlr_model_task_{name}(void *worker)\n\
+             {{\n\
+                 int32_t (*raw)(int32_t) = (void *)0x{address:x}UL;\n\
+                 if (!worker || !nlr_services.registry_lookup) return -1;\n\
+                 int32_t id = *(const int32_t *)worker;\n\
+                 if (id <= 0 || (uint32_t)id > NLR_REGISTRY_IDS) return -1;\n\
+                 void *registered = 0;\n\
+                 nlr_services.registry_lookup(NLR_REGISTRY_TYPE_TASK, (uint32_t)id, &registered);\n\
+                 if (registered != worker) return -1;\n\
+                 return raw(id) == 0 ? 0 : -1;\n\
+             }}\n",
+        ));
+    }
+    output
 }
 
 /// Emit the bindings translation unit for a profile.
-pub(crate) fn generate(profile: &Profile, menu_enabled: bool) -> String {
+pub(crate) fn generate(profile: &Profile, menu_enabled: bool) -> Result<String, crate::Error> {
+    let mem_arena = profile.resolve_mem_arena()?;
+    if profile
+        .abi
+        .task
+        .is_some_and(nloader_profile::TaskFamily::wake_takes_message)
+        && profile
+            .services
+            .native_card
+            .as_ref()
+            .is_some_and(|c| c.menu.wake_flag_set.is_none())
+    {
+        return Err(crate::Error::Object(
+            "message workers do not provide GUI mask wake for native card".into(),
+        ));
+    }
     let value = |field: &str| -> Option<u64> {
         let s = &profile.services;
         match field {
@@ -689,6 +735,7 @@ pub(crate) fn generate(profile: &Profile, menu_enabled: bool) -> String {
     out.push_str(
         "#include \"nlr/services.h\"\n#include \"nlr/menu.h\"\n#include \"nlr/manifest.h\"\n#include \"nlr/native_card.h\"\n\n",
     );
+    out.push_str("\nextern const struct nlr_services nlr_services;\n");
     out.push_str("/* Generated per-model bindings. Raw addresses come from the validated\n");
     out.push_str(" * profile; adapters normalize firmware ABI differences onto the\n");
     out.push_str(" * nlr_services contract. Missing profile fields stay null and are\n");
@@ -700,6 +747,10 @@ pub(crate) fn generate(profile: &Profile, menu_enabled: bool) -> String {
                 "#define {define} 0UL /* not established for this model yet */\n"
             )),
         }
+    }
+    match mem_arena {
+        Some(v) => out.push_str(&format!("#define NLR_MODEL_MEM_ARENA 0x{v:x}UL\n")),
+        None => out.push_str("#define NLR_MODEL_MEM_ARENA 0UL\n"),
     }
 
     if profile.services.fs_seek.is_some() {
@@ -724,23 +775,62 @@ static int32_t nlr_model_file_seek(int32_t fd, int32_t whence, uint32_t offset,
             out.push_str("#endif\n");
         }
     }
+    if profile.services.worker_init.is_some()
+        && profile
+            .abi
+            .task
+            .is_some_and(nloader_profile::TaskFamily::init_takes_config_third)
+    {
+        out.push_str(
+            r#"
+/* This body's initializer is (worker, callback, config): it creates the event
+ * flag into worker+0x38, stores the callback at worker+0x48 and hands the
+ * kernel a body that calls back with (self, events). The core contract also
+ * carries the wake mask, which this entry does not take and which nothing
+ * here needs: the core sets the flag itself, with the pattern it fixes, once
+ * the worker is started. Calling the raw address with four arguments would
+ * put the mask where the config belongs, so the mask is discarded and the
+ * config shifted into the register the stock entry reads it from. */
+static void nlr_model_worker_init(void *worker, void (*callback)(void *, uintptr_t),
+                                  uint32_t mask, struct nlr_task_config *config)
+{
+    void (*raw)(void *, void (*)(void *, uintptr_t), struct nlr_task_config *) =
+        (void *)NLR_MODEL_WORKER_INIT;
+    (void)mask;
+    raw(worker, callback, config);
+}
+"#,
+        );
+    }
     if profile.services.flag_set.is_some() {
         out.push_str(
             if profile
                 .abi
                 .task
-                .is_some_and(nloader_profile::TaskFamily::flag_slot_is_id)
+                .is_some_and(nloader_profile::TaskFamily::wake_takes_message)
             {
                 r#"
-/* This body's set entry is the kernel's own set_flg(ID, pattern): it bounds
- * the id against the flag count and indexes the flag table, so the slot at
- * worker+0x38 holds the id worker_init created, not the object. Passing the
- * slot's address instead is refused as a bad id and wakes nothing, with no
- * fault to show for it, so the id is loaded here and the status kept. */
+/* This body's flag entry is a queue send, not a bit set: it takes (id,
+ * message), bounds the pattern at message+0x08, writes the queue link at
+ * message+0x00 when it has to hold the message, and the worker body then
+ * hands message+0x10 to the callback. The message must therefore outlive
+ * this call and stay writable; core owns one (nlr_load.wake) and this
+ * adapter fills the two fields this family reads. The pattern is the one
+ * both stock wake wrappers use (2, inside the flag's 1..3). The mask
+ * contract cannot express a message, so nlr_model_flag_set refuses rather
+ * than passing a small integer where the send would dereference it. */
+static int32_t nlr_model_flag_wake(void *flag, struct nlr_wake_message *message)
+{
+    int32_t (*raw)(int32_t, void *) = (void *)NLR_MODEL_FLAG_SET;
+    message->pattern = 2;
+    message->self = message;
+    return raw(*(const int32_t *)flag, message) ? -1 : 0;
+}
 static int32_t nlr_model_flag_set(void *flag, uint32_t mask)
 {
-    int32_t (*raw)(int32_t, uint32_t) = (void *)NLR_MODEL_FLAG_SET;
-    return raw(*(const int32_t *)flag, mask) ? -1 : 0;
+    (void)flag;
+    (void)mask;
+    return -1;
 }
 "#
             } else {
@@ -763,23 +853,35 @@ static int32_t nlr_model_flag_set(void *flag, uint32_t mask)
             if profile
                 .abi
                 .mem
+                .is_some_and(nloader_profile::MemFamily::takes_arena)
+            {
+                r#"
+/* This body's allocator takes (arena, bytes, &out) and returns a status,
+ * refusing a null destination. */
+static int32_t nlr_model_alloc(uint32_t bytes, void **out)
+{
+    int32_t (*raw)(void *, uint32_t, void **) = (void *)NLR_MODEL_MEM_ALLOC;
+    void *p = 0;
+    int32_t status = raw((void *)NLR_MODEL_MEM_ARENA, bytes, &p);
+    /* A failure may still carry an owner; core must retain it. */
+    *out = p;
+    return status ? status : (p ? 0 : -1);
+}
+"#
+            } else if profile
+                .abi
+                .mem
                 .is_some_and(nloader_profile::MemFamily::allocates_through_out)
             {
                 r#"
-/* This body's allocator takes the destination and returns a status, and
- * refuses a null destination, so the payload can only come back through the
- * argument. The heap is fixed inside the stock entry. */
 static int32_t nlr_model_alloc(uint32_t bytes, void **out)
 {
     int32_t (*raw)(uint32_t, void **) = (void *)NLR_MODEL_MEM_ALLOC;
     void *p = 0;
     int32_t status = raw(bytes, &p);
-    if (status || !p) {
-        *out = 0;
-        return -1;
-    }
+    /* A failure may still carry an owner; core must retain it. */
     *out = p;
-    return 0;
+    return status ? status : (p ? 0 : -1);
 }
 "#
             } else {
@@ -803,10 +905,22 @@ static int32_t nlr_model_alloc(uint32_t bytes, void **out)
             if profile
                 .abi
                 .mem
+                .is_some_and(nloader_profile::MemFamily::takes_arena)
+            {
+                r#"
+/* The matching release takes (arena, ptr) and returns a status. */
+static int32_t nlr_model_release(void *ptr)
+{
+    int32_t (*raw)(void *, void *) = (void *)NLR_MODEL_MEM_FREE;
+    return raw((void *)NLR_MODEL_MEM_ARENA, ptr) ? -1 : 0;
+}
+"#
+            } else if profile
+                .abi
+                .mem
                 .is_some_and(nloader_profile::MemFamily::allocates_through_out)
             {
                 r#"
-/* The matching release returns a status rather than nothing. */
 static int32_t nlr_model_release(void *ptr)
 {
     int32_t (*raw)(void *) = (void *)NLR_MODEL_MEM_FREE;
@@ -832,21 +946,7 @@ static int32_t nlr_model_release(void *ptr)
     // particular ter_tsk's same-PCB refusal must never become success.
     if let Some(exit) = &profile.services.exit {
         out.push_str("\n#if defined(NLR_STAGE_EXEC)\n");
-        for (name, address) in [
-            ("suspend", exit.suspend),
-            ("resume", exit.resume),
-            ("terminate", exit.terminate),
-            ("restart", exit.restart),
-        ] {
-            out.push_str(&format!(
-                "static int32_t nlr_model_task_{name}(void *worker)\n\
-                 {{\n\
-                     int32_t (*raw)(int32_t) = (void *)0x{address:x}UL;\n\
-                     int32_t id = *(const int32_t *)worker;\n\
-                     return raw(id) == 0 ? 0 : -1;\n\
-                 }}\n",
-            ));
-        }
+        out.push_str(&task_exit_adapters(exit));
         out.push_str(&format!(
             "static const struct nlr_exit_services nlr_model_exit_services = {{\n\
                  .input_callback = (void (**)(void *))0x{:x}UL,\n\
@@ -858,8 +958,13 @@ static int32_t nlr_model_release(void *ptr)
                  .restart = nlr_model_task_restart,\n\
                  .release_mask = 0x{:x}U,\n\
                  .menu_release_code = 0x{:x}U,\n\
+                 .input_original = {input_original},\n\
              }};\n#endif\n",
             exit.input_callback, exit.bank, exit.mask, exit.release_mask, exit.menu_release_code,
+            input_original = match profile.services.program.as_ref().and_then(|p| p.input_original) {
+                Some(addr) => format!("(void (*)(void *))0x{addr:x}UL"),
+                None => "0".to_string(),
+            },
         ));
     }
 
@@ -895,11 +1000,35 @@ static int32_t nlr_model_release(void *ptr)
     out.push_str(&crate::paint_bindings::generate(profile));
     out.push_str(&crate::time_bindings::generate(profile));
     out.push_str(&crate::input_bindings::generate(profile));
-    out.push_str(&code_services(profile));
+    out.push_str(&code_services(profile)?);
     out.push_str("\nconst struct nlr_services nlr_services = {\n    .abi = 1,\n");
+    if profile
+        .abi
+        .task
+        .is_some_and(nloader_profile::TaskFamily::wake_takes_message)
+    {
+        out.push_str("    .wake_family = NLR_WAKE_MESSAGE,\n    .gui_mask_capable = 0,\n");
+    } else {
+        out.push_str("    .wake_family = NLR_WAKE_MASK,\n    .gui_mask_capable = 1,\n");
+    }
+
+    // A service is wired straight to its stock address only when the firmware
+    // entry already has the contract's signature. The worker initializer is
+    // the one member whose signature is a family fact, so its directness is
+    // decided by the declared family rather than by this list alone.
+    let is_direct = |member: &str| {
+        if member == "worker_init" {
+            !profile
+                .abi
+                .task
+                .is_some_and(nloader_profile::TaskFamily::init_takes_config_third)
+        } else {
+            DIRECT.contains(&member)
+        }
+    };
     for (field, _, member) in MAPPINGS {
         let expr = match value(field) {
-            Some(_) if DIRECT.contains(member) => format!("(void *){}", define_of(field)),
+            Some(_) if is_direct(member) => format!("(void *){}", define_of(field)),
             Some(_) => format!("nlr_model_{}", member_of(field)), // adapter function
             None => "0".to_string(),
         };
@@ -917,6 +1046,14 @@ static int32_t nlr_model_release(void *ptr)
         } else {
             out.push_str(&format!("    .{member} = {expr},\n"));
         }
+    }
+    if profile.services.flag_set.is_some()
+        && profile
+            .abi
+            .task
+            .is_some_and(nloader_profile::TaskFamily::wake_takes_message)
+    {
+        out.push_str("    .flag_wake = nlr_model_flag_wake,\n");
     }
     if let Some(flags) = profile.services.file_ops.open_read_write {
         out.push_str(&format!("    .file_open_rw = {flags:#x}U,\n"));
@@ -1179,7 +1316,7 @@ static int32_t nlr_model_release(void *ptr)
             .join(", ")
     ));
     out.push_str("};\n");
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1187,6 +1324,63 @@ mod tests {
     use super::*;
     use nloader_profile::{ExitServices, FsFamily};
     use std::{path::Path, process::Command};
+    fn generate(p: &Profile, menu: bool) -> String {
+        super::generate(p, menu).unwrap()
+    }
+
+    #[test]
+    fn derived_code_channel_fails_before_incomplete_service_tuple() {
+        let mut profile = Profile::default();
+        profile.services.exec.cacheable_strategy =
+            nloader_profile::CacheableStrategy::Z63TranslateMairV1;
+        assert!(code_services(&profile).unwrap().is_empty());
+        profile.services.code = Some(Default::default());
+        for cacheable in [None, Some(0x8000)] {
+            profile.services.exec.cacheable = cacheable;
+            for menu in [false, true] {
+                let error = super::generate(&profile, menu).unwrap_err().to_string();
+                assert!(
+                    error.contains("ABI5 writable-alias code channel"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_code_channel_still_emits_a_service_object() {
+        let mut profile = Profile::default();
+        profile.services.code = Some(nloader_profile::CodeServices {
+            text_lo: Some(0x40000000),
+            text_hi: Some(0x40200000),
+            alias_lo: Some(0x20000000),
+            alias_hi: Some(0x20200000),
+            ..Default::default()
+        });
+        let exec = &mut profile.services.exec;
+        exec.manager = Some(0x1000);
+        exec.mmu_translate = Some(0x2000);
+        exec.page_query = Some(0x3000);
+        exec.cacheable = Some(0x4000);
+        exec.icache_inval = Some(0x5000);
+        profile.services.dcache_clean = Some(0x6000);
+        let generated = super::generate(&profile, false).unwrap();
+        assert_eq!(
+            generated
+                .matches("static const struct nlr_code_services nlr_model_code_services =")
+                .count(),
+            1
+        );
+        assert!(generated.contains(".cacheable = (uint32_t (*)(void *))0x4000UL"));
+        profile.services.exec.cacheable_strategy =
+            nloader_profile::CacheableStrategy::Z63TranslateMairV1;
+        profile.services.exec.cacheable = None;
+        let error = super::generate(&profile, false).unwrap_err().to_string();
+        assert!(
+            error.contains("ABI5 writable-alias code channel"),
+            "{error}"
+        );
+    }
 
     #[test]
     #[ignore = "requires clang"]
@@ -1284,6 +1478,327 @@ int main(void)
             assert!(
                 run.status.success(),
                 "seek adapter behavior failed ({optimization}):\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn z63_heap_passes_arena_to_alloc_and_release() {
+        let mut profile = Profile::default();
+        profile.abi.mem = Some(nloader_profile::MemFamily::Z63HeapV1);
+        profile.services.mem_alloc = Some(0x1000);
+        profile.services.mem_free = Some(0x2000);
+        profile.services.mem_arena = Some(0x90000);
+        profile.memory.native_ram = vec![nloader_profile::AddressRange {
+            start: 0x90000,
+            end: 0x96078,
+        }];
+        profile.services.heap = Some(nloader_profile::HeapServices {
+            manager: profile.services.mem_arena,
+            list_allocated: Some(0x10),
+            list_free: Some(8),
+            node_pool: Some(0x78),
+            node_count: Some(0x400),
+            node_bytes: Some(0x18),
+            node_next: Some(0),
+            node_base: Some(8),
+            node_size: Some(0x10),
+            guard_flag: Some(0x20),
+            guard_bytes: Some(0x1000),
+            round_bytes: Some(0x1000),
+        });
+        let generated = generate(&profile, false);
+        assert!(generated.contains("#define NLR_MODEL_MEM_ARENA 0x90000UL"));
+        assert!(generated.contains("int32_t (*raw)(void *, uint32_t, void **)"));
+        assert!(generated.contains("raw((void *)NLR_MODEL_MEM_ARENA, bytes, &p)"));
+        assert!(generated.contains("int32_t (*raw)(void *, void *)"));
+        assert!(generated.contains("raw((void *)NLR_MODEL_MEM_ARENA, ptr)"));
+        let g2 = generated
+            .replacen(
+                "#define NLR_MODEL_MEM_ALLOC 0x1000UL",
+                "#define NLR_MODEL_MEM_ALLOC ((uintptr_t)native_alloc)",
+                1,
+            )
+            .replacen(
+                "#define NLR_MODEL_MEM_FREE 0x2000UL",
+                "#define NLR_MODEL_MEM_FREE ((uintptr_t)native_free)",
+                1,
+            );
+        let native = r#"
+#include <assert.h>
+#include <stdint.h>
+static void *seen_alloc_arena, *seen_free_arena, *seen_free_ptr;
+static uint32_t seen_bytes;
+static uint8_t fake_buf[64];
+static int32_t native_alloc(void *arena, uint32_t bytes, void **out) {
+    seen_alloc_arena = arena; seen_bytes = bytes; *out = fake_buf; return 0;
+}
+static int32_t native_free(void *arena, void *ptr) {
+    seen_free_arena = arena; seen_free_ptr = ptr; return 0;
+}
+"#;
+        let harness = r#"
+int main(void) {
+    void *p = 0;
+    assert(nlr_services.alloc(0x7340, &p) == 0);
+    assert(seen_alloc_arena == (void *)0x90000ULL);
+    assert(seen_bytes == 0x7340 && p == fake_buf);
+    assert(nlr_services.release(p) == 0);
+    assert(seen_free_arena == (void *)0x90000ULL);
+    assert(seen_free_ptr == fake_buf);
+    return 0;
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let inc = dir.path().join("include/nlr");
+        std::fs::create_dir_all(&inc).unwrap();
+        std::fs::write(
+            inc.join("card_config.h"),
+            "#define NLR_CARD_ROOT \"A:\\\\NLOADER\\\\\"\n",
+        )
+        .unwrap();
+        let src = dir.path().join("heap_adapter.c");
+        std::fs::write(&src, format!("{native}\n{g2}\n{harness}")).unwrap();
+        let core_inc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../core/include");
+        for opt in ["-O0", "-Os"] {
+            let bin = dir.path().join("heap_adapter");
+            let comp = Command::new("clang")
+                .args(["-Wall", "-Wextra", "-Werror", opt])
+                .arg("-I")
+                .arg(&core_inc)
+                .arg("-I")
+                .arg(dir.path().join("include"))
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(
+                comp.status.success(),
+                "{}",
+                String::from_utf8_lossy(&comp.stderr)
+            );
+            assert!(Command::new(&bin).output().unwrap().status.success());
+        }
+    }
+
+    /// The wake entry is the second member whose signature is a family fact:
+    /// on Z 6III it is a queue send that takes a message object, so the mask
+    /// contract is refused and the message core owns is filled instead.
+    #[test]
+    fn the_wake_is_wired_by_the_declared_family() {
+        let mut z8 = Profile::default();
+        z8.abi.task = Some(nloader_profile::TaskFamily::Z8WorkerV1);
+        z8.services.flag_set = Some(0x10000);
+        let direct = generate(&z8, false);
+        assert!(direct.contains("    .flag_set = nlr_model_flag_set,"));
+        assert!(!direct.contains(".flag_wake = nlr_model_flag_wake,"));
+        assert!(!direct.contains("static int32_t nlr_model_flag_wake("));
+
+        let mut z63 = Profile::default();
+        z63.abi.task = Some(nloader_profile::TaskFamily::Z63WorkerV1);
+        z63.services.flag_set = Some(0x10000);
+        let adapted = generate(&z63, false);
+        assert!(adapted.contains("    .flag_wake = nlr_model_flag_wake,"));
+        assert!(adapted.contains("static int32_t nlr_model_flag_wake("));
+        assert!(adapted.contains("    .flag_set = nlr_model_flag_set,"));
+        assert!(adapted.contains("    (void)mask;\n    return -1;"));
+    }
+
+    #[test]
+    fn z63_wake_adapter_fills_the_message_and_refuses_the_mask() {
+        let mut profile = Profile::default();
+        profile.abi.task = Some(nloader_profile::TaskFamily::Z63WorkerV1);
+        profile.services.flag_set = Some(0x10000);
+        let generated = generate(&profile, false);
+        let address_define = "#define NLR_MODEL_FLAG_SET 0x10000UL";
+        assert_eq!(generated.matches(address_define).count(), 1);
+        // Replace only the synthetic service address. The adapter body and
+        // published service table remain the real generator's output.
+        let generated = generated.replacen(
+            address_define,
+            "#define NLR_MODEL_FLAG_SET ((uintptr_t)native_send)",
+            1,
+        );
+        let native_service = r#"
+#include <assert.h>
+#include <stdint.h>
+#include "nlr/services.h"
+static int32_t seen_id, seen_status;
+static void *seen_message;
+static int32_t native_send(int32_t id, void *message)
+{
+    seen_id = id;
+    seen_message = message;
+    return seen_status;
+}
+"#;
+        let harness = r#"
+int main(void)
+{
+    uint32_t flag = 7;
+    struct nlr_wake_message message = { 0 };
+    assert(nlr_services.flag_wake);
+    assert(nlr_services.flag_set);
+    assert(nlr_services.flag_wake(&flag, &message) == 0);
+    assert(seen_id == 7);
+    assert(seen_message == &message);
+    assert(message.pattern == 2);
+    assert(message.self == &message);
+    /* The stock entry's nonzero status is normalized to -1. */
+    seen_status = -17;
+    assert(nlr_services.flag_wake(&flag, &message) == -1);
+    /* The mask contract cannot reach this entry: it must refuse. */
+    assert(nlr_services.flag_set(&flag, 1) == -1);
+    return 0;
+}
+"#;
+        let directory = tempfile::tempdir().unwrap();
+        let generated_include = directory.path().join("include/nlr");
+        std::fs::create_dir_all(&generated_include).unwrap();
+        std::fs::write(
+            generated_include.join("card_config.h"),
+            "#define NLR_CARD_ROOT \"A:\\\\NLOADER\\\\\"\n",
+        )
+        .unwrap();
+        let source = directory.path().join("wake_adapter.c");
+        std::fs::write(&source, format!("{native_service}\n{generated}\n{harness}")).unwrap();
+        let core_include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../core/include");
+        for optimization in ["-O0", "-Os"] {
+            let binary = directory.path().join("wake_adapter");
+            let compilation = Command::new("clang")
+                .args(["-Wall", "-Wextra", "-Werror", optimization])
+                .arg("-I")
+                .arg(&core_include)
+                .arg("-I")
+                .arg(directory.path().join("include"))
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .expect("clang should be available");
+            assert!(
+                compilation.status.success(),
+                "wake adapter compilation failed ({optimization}):\n{}",
+                String::from_utf8_lossy(&compilation.stderr)
+            );
+            let run = Command::new(&binary).output().unwrap();
+            assert!(
+                run.status.success(),
+                "wake adapter behavior failed ({optimization}):\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+
+    /// The worker initializer is the one member whose signature is fixed by
+    /// the declared family: Z8 takes the mask, Z 6III does not. Wiring the Z
+    /// 6III address straight would put the mask where the config belongs.
+    #[test]
+    fn the_worker_initializer_is_wired_by_the_declared_family() {
+        let mut z8 = Profile::default();
+        z8.abi.task = Some(nloader_profile::TaskFamily::Z8WorkerV1);
+        z8.services.worker_init = Some(0x10000);
+        let direct = generate(&z8, false);
+        assert!(direct.contains("    .worker_init = (void *)NLR_MODEL_WORKER_INIT,"));
+        assert!(!direct.contains("static void nlr_model_worker_init("));
+
+        let mut z63 = Profile::default();
+        z63.abi.task = Some(nloader_profile::TaskFamily::Z63WorkerV1);
+        z63.services.worker_init = Some(0x10000);
+        let adapted = generate(&z63, false);
+        assert!(adapted.contains("    .worker_init = nlr_model_worker_init,"));
+        assert!(adapted.contains("    (void)mask;\n    raw(worker, callback, config);"));
+        assert!(!adapted.contains("    .worker_init = (void *)NLR_MODEL_WORKER_INIT,"));
+    }
+
+    #[test]
+    #[ignore = "requires clang"]
+    fn z63_worker_init_adapter_passes_the_config_and_drops_the_mask() {
+        let mut profile = Profile::default();
+        profile.abi.task = Some(nloader_profile::TaskFamily::Z63WorkerV1);
+        profile.services.worker_init = Some(0x10000);
+        let generated = generate(&profile, false);
+        let address_define = "#define NLR_MODEL_WORKER_INIT 0x10000UL";
+        assert_eq!(generated.matches(address_define).count(), 1);
+        // Replace only the synthetic service address. The adapter body and
+        // published service table remain the real generator's output.
+        let generated = generated.replacen(
+            address_define,
+            "#define NLR_MODEL_WORKER_INIT ((uintptr_t)native_init)",
+            1,
+        );
+        let native_service = r#"
+#include <assert.h>
+#include <stdint.h>
+#include "nlr/services.h"
+static void *seen_worker, *seen_config;
+static void (*seen_callback)(void *, uintptr_t);
+static uint32_t calls;
+static void native_init(void *worker, void (*callback)(void *, uintptr_t),
+                        struct nlr_task_config *config)
+{
+    seen_worker = worker;
+    seen_callback = callback;
+    seen_config = config;
+    calls++;
+}
+static void callback(void *self, uintptr_t events)
+{
+    (void)self;
+    (void)events;
+}
+"#;
+        let harness = r#"
+int main(void)
+{
+    uint8_t worker[0x58];
+    struct nlr_task_config config = {
+        1, 32, 0x4000, 0, { 'N', 'L', 'R', 0, 0, 0, 0, 0 }, { 0, 0, 0 }, 0, 0
+    };
+    assert(nlr_services.worker_init);
+    nlr_services.worker_init(worker, callback, 0x3u, &config);
+    assert(calls == 1);
+    assert(seen_worker == (void *)worker);
+    assert(seen_callback == callback);
+    assert(seen_config == &config);
+    return 0;
+}
+"#;
+        let directory = tempfile::tempdir().unwrap();
+        let generated_include = directory.path().join("include/nlr");
+        std::fs::create_dir_all(&generated_include).unwrap();
+        std::fs::write(
+            generated_include.join("card_config.h"),
+            "#define NLR_CARD_ROOT \"A:\\\\NLOADER\\\\\"\n",
+        )
+        .unwrap();
+        let source = directory.path().join("worker_adapter.c");
+        std::fs::write(&source, format!("{native_service}\n{generated}\n{harness}")).unwrap();
+        let core_include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../core/include");
+        for optimization in ["-O0", "-Os"] {
+            let binary = directory.path().join("worker_adapter");
+            let compilation = Command::new("clang")
+                .args(["-Wall", "-Wextra", "-Werror", optimization])
+                .arg("-I")
+                .arg(&core_include)
+                .arg("-I")
+                .arg(directory.path().join("include"))
+                .arg(&source)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .expect("clang should be available");
+            assert!(
+                compilation.status.success(),
+                "worker adapter compilation failed ({optimization}):\n{}",
+                String::from_utf8_lossy(&compilation.stderr)
+            );
+            let run = Command::new(&binary).output().unwrap();
+            assert!(
+                run.status.success(),
+                "worker adapter behavior failed ({optimization}):\n{}",
                 String::from_utf8_lossy(&run.stderr)
             );
         }
@@ -1410,6 +1925,132 @@ int main(void)
             "#if defined(NLR_STAGE_EXEC)\n    .exit = &nlr_model_exit_services,\n#else\n    .exit = 0,\n#endif"
         ));
         assert!(!generated.contains("raw(worker)"));
+        assert_eq!(
+            generated
+                .matches("if (registered != worker) return -1;")
+                .count(),
+            4
+        );
+    }
+
+    #[test]
+    fn z63_exit_generates_checked_worker_adapters() {
+        let mut profile = Profile::default();
+        profile.abi.task = Some(nloader_profile::TaskFamily::Z63WorkerV1);
+        profile.services.exit = Some(test_exit());
+        let generated = super::generate(&profile, false).unwrap();
+        assert!(generated.contains("nlr_model_exit_services"));
+        assert_eq!(
+            generated
+                .matches("if (registered != worker) return -1;")
+                .count(),
+            4
+        );
+        assert!(!generated.contains("raw(worker)"));
+    }
+
+    fn test_exit() -> ExitServices {
+        ExitServices {
+            input_callback: 0x70008,
+            bank: 1,
+            mask: 0xc000,
+            release_mask: 0x8000,
+            menu_release_code: 0x279,
+            menu_release_mapping: nloader_profile::ExecutionTable {
+                name: "menu_release".into(),
+                address: 0x20000,
+                element_bytes: 4,
+                values: vec![0, 0x279],
+            },
+            suspend: 0x21000,
+            resume: 0x22000,
+            terminate: 0x23000,
+            restart: 0x24000,
+            bodies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn task_exit_adapters_check_owner_id_and_native_errors() {
+        let exit = test_exit();
+        let mut adapters = task_exit_adapters(&exit);
+        for address in ["21000", "22000", "23000", "24000"] {
+            adapters = adapters.replace(&format!("(void *)0x{address}UL"), "(void *)native_task");
+        }
+        let source = format!(
+            r#"
+#include <assert.h>
+#include <stdint.h>
+#include "nlr/services.h"
+static int32_t native_status, native_id;
+static unsigned native_calls;
+static void *registered_owner;
+static void registry(uint32_t type, uint32_t id, void **out)
+{{
+    assert(type == NLR_REGISTRY_TYPE_TASK);
+    assert(id == 7);
+    *out = registered_owner;
+}}
+static int32_t native_task(int32_t id)
+{{
+    native_id = id;
+    native_calls++;
+    return native_status;
+}}
+const struct nlr_services nlr_services = {{ .registry_lookup = registry }};
+{adapters}
+int main(void)
+{{
+    int32_t worker = 7;
+    int32_t (*entries[])(void *) = {{ nlr_model_task_suspend, nlr_model_task_resume,
+        nlr_model_task_terminate, nlr_model_task_restart }};
+    const int32_t statuses[] = {{ 0, -18, -25, -28, -41, -42, -43 }};
+    for (unsigned entry = 0; entry < 4; entry++) {{
+        registered_owner = &worker;
+        for (unsigned index = 0; index < sizeof(statuses) / sizeof(statuses[0]); index++) {{
+            native_status = statuses[index];
+            unsigned before = native_calls;
+            assert(entries[entry](&worker) == (native_status == 0 ? 0 : -1));
+            assert(native_id == 7 && native_calls == before + 1);
+        }}
+        unsigned before = native_calls;
+        assert(entries[entry](0) == -1);
+        registered_owner = 0;
+        assert(entries[entry](&worker) == -1);
+        const int32_t invalid[] = {{ 0, -1, (int32_t)NLR_REGISTRY_IDS + 1 }};
+        for (unsigned index = 0; index < sizeof(invalid) / sizeof(invalid[0]); index++) {{
+            worker = invalid[index];
+            assert(entries[entry](&worker) == -1);
+        }}
+        assert(native_calls == before);
+        worker = 7;
+    }}
+    return 0;
+}}
+"#
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let source_path = directory.path().join("task_exit.c");
+        std::fs::write(&source_path, source).unwrap();
+        let include = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../core/include");
+        for optimization in ["-O0", "-O1", "-Os"] {
+            let binary = directory.path().join("task_exit");
+            let result = Command::new("clang")
+                .args(["-Wall", "-Wextra", "-Werror", optimization])
+                .arg("-I")
+                .arg(&include)
+                .arg(&source_path)
+                .arg("-o")
+                .arg(&binary)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(Command::new(&binary).status().unwrap().success());
+        }
     }
 
     /// The Setup cursor fields come from [menu.setup.cursor] only with the
@@ -1476,5 +2117,20 @@ int main(void)
         assert!(!generate(&profile, true).contains(".cursor_setting"));
         profile.menu.setup = Some(setup(0));
         assert!(!generate(&profile, false).contains(".cursor_setting"));
+    }
+    #[test]
+    fn generator_refuses_missing_and_conflicting_explicit_allocator_contracts() {
+        let mut p = Profile::default();
+        p.abi.mem = Some(nloader_profile::MemFamily::Z63HeapV1);
+        p.services.mem_alloc = Some(0x10000);
+        p.services.mem_free = Some(0x10004);
+        assert!(super::generate(&p, false).is_err());
+        p.services.mem_arena = Some(0x90000);
+        assert!(super::generate(&p, false).is_err());
+        p.services.heap = Some(nloader_profile::HeapServices {
+            manager: Some(0x91000),
+            ..Default::default()
+        });
+        assert!(super::generate(&p, false).is_err());
     }
 }

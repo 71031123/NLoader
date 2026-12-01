@@ -96,6 +96,10 @@ pub struct MenuOwnPage {
     pub row_hide_stock: Vec<u8>,
     #[serde(default)]
     pub selected_offset: Option<u32>,
+    /// Viewport base in the audited Z63 window record; separate from its
+    /// relative selected row at +0x32. Absent preserves legacy families.
+    #[serde(default)]
+    pub scroll_offset: Option<u32>,
     #[serde(default)]
     pub viewport_bottom: Option<u16>,
     /// Item words every row record takes in place of the template's, as
@@ -842,6 +846,53 @@ impl Profile {
                     );
                 }
             }
+            let z63_list = self.abi.ui == Some(UiFamily::Z63MenuV1)
+                && page.template_window == 0x31d
+                && page.style_page.is_some();
+            if let Some(offset) = page.scroll_offset {
+                if !z63_list || offset != 0x58 {
+                    report.add(
+                        "menu.page.scroll_offset",
+                        IssueKind::Unsupported,
+                        "scroll offset is audited only at +0x58 for the Z63 0x31D styled list",
+                    );
+                }
+            }
+            if z63_list {
+                if !self.identity.model.eq_ignore_ascii_case("z6iii")
+                    || self.identity.firmware != "2.00"
+                {
+                    report.add(
+                        "menu.page",
+                        IssueKind::Unsupported,
+                        "the confirmation-to-list policy is audited only for Z6III 2.00",
+                    );
+                }
+                if !page.dynamic_rows
+                    || page.row_slots.len() != 64
+                    || page.rebuild.is_none()
+                    || page.scroll_offset != Some(0x58)
+                    || self
+                        .menu
+                        .events
+                        .as_ref()
+                        .is_none_or(|e| e.nav_first != 0x712)
+                {
+                    report.add("menu.page.rebuild", IssueKind::Invalid,
+                        "the Z63 0x31D list needs dynamic rows, 64 row slots, rebuild/present, scroll +0x58 and stay 0x712");
+                }
+                if page
+                    .rebuild
+                    .as_ref()
+                    .is_some_and(|r| r.present_args != [3, 7])
+                {
+                    report.add(
+                        "menu.page.rebuild.present_args",
+                        IssueKind::Conflict,
+                        "the audited Z63 present contract takes arguments 3 and 7",
+                    );
+                }
+            }
             if page
                 .viewport_bottom
                 .is_some_and(|bottom| ![424, 480].contains(&bottom))
@@ -1422,13 +1473,43 @@ impl Profile {
                     && u32_at(stock, 0)? & MENU_PAGE_LIST_FLAG != 0
                     && u16_at(stock, 0x20)? >= 1
                     && (page.viewport_bottom.is_none()
-                        || (u16_at(stock, 0x28)? == 424 && u16_at(stock, 0x30)? == 424))
+                        || if self.abi.ui == Some(UiFamily::Z63MenuV1)
+                            && page.template_window == 0x31d
+                            && page.style_page.is_some()
+                        {
+                            let style = self.menu_bytes(bytes, page.style_page?, 80)?;
+                            u16_at(style, 0x28)? == 480 && u16_at(style, 0x30)? == 480
+                        } else {
+                            u16_at(stock, 0x28)? == 424 && u16_at(stock, 0x30)? == 424
+                        })
                     && self.in_segment(elements, MemorySegmentKind::Xip)
                     && terminated
                     && titles == 1,
                 u64_at(record, 0x28)?,
             ))
         })();
+        if self.abi.ui == Some(UiFamily::Z63MenuV1)
+            && page.template_window == 0x31d
+            && page.style_page.is_some()
+        {
+            let style_valid = page
+                .style_page
+                .and_then(|address| self.menu_bytes(bytes, address, 80))
+                .is_some_and(|style| {
+                    u32_at(style, 0).is_some_and(|flags| flags & MENU_PAGE_LIST_FLAG != 0)
+                        && u16_at(style, 0x20).is_some_and(|count| count > 0)
+                        && u64_at(style, 0x40)
+                            .is_some_and(|layout| self.memory.is_xip_range(layout, 2))
+                        && u16_at(style, 0x28) == Some(480)
+                        && u16_at(style, 0x30) == Some(480)
+                        && u32_at(style, 0x48) == Some(8)
+                        && u32_at(style, 0x4c) == Some(0)
+                });
+            if !style_valid {
+                report.add("menu.page.style_page", IssueKind::Conflict,
+                    "the Z63 style must be the mapped native list record with 480px rectangles and list tail");
+            }
+        }
         let template_handlers = match template {
             Some((true, handlers)) => Some(handlers),
             _ => {

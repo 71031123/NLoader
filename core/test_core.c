@@ -384,8 +384,9 @@ static uint8_t worker2_obj[0x200] __attribute__((aligned(8)));
 static uint8_t wrong_svc_obj[0x200] __attribute__((aligned(8)));
 static uint8_t decoy_obj[0x200] __attribute__((aligned(8)));
 static void *registry_table[NLR_REGISTRY_IDS + 1];
-static void (*worker_callback)(void *, uint32_t);
+static void (*worker_callback)(void *, uintptr_t);
 static int worker_init_silent;
+static int worker_self_published_by_start;
 
 static void mock_registry(uint32_t type, uint32_t id, void **out)
 {
@@ -395,7 +396,7 @@ static void mock_registry(uint32_t type, uint32_t id, void **out)
 }
 
 static void fill_worker(void *worker, uint32_t id,
-                        void (*callback)(void *, uint32_t))
+                        void (*callback)(void *, uintptr_t))
 {
     uint8_t *w = worker;
     /* Only the family-sized worker object is cleared: for the real runtime
@@ -413,7 +414,7 @@ static void fill_worker(void *worker, uint32_t id,
     memcpy(w + offsetof(struct nlr_runtime, load.svc), &table, sizeof table);
 }
 
-static void mock_worker_init(void *worker, void (*callback)(void *, uint32_t),
+static void mock_worker_init(void *worker, void (*callback)(void *, uintptr_t),
                              uint32_t mask, struct nlr_task_config *config)
 {
     (void)mask;
@@ -421,6 +422,10 @@ static void mock_worker_init(void *worker, void (*callback)(void *, uint32_t),
         return;
     worker_callback = callback;
     fill_worker(worker, 5, callback);
+    if (worker_self_published_by_start) {
+        uint64_t self = 0;
+        memcpy((uint8_t *)worker + NLR_WORKER_SELF_OFFSET, &self, sizeof self);
+    }
     /* The firmware task creator registers the task object; the mock mirrors
      * that so registry discovery behaves like the body. */
     registry_table[5] = worker;
@@ -429,12 +434,15 @@ static void mock_worker_init(void *worker, void (*callback)(void *, uint32_t),
 
 static void mock_worker_start(void *worker)
 {
-    (void)worker;
+    if (worker_self_published_by_start) {
+        uint64_t self = (uint64_t)(uintptr_t)worker;
+        memcpy((uint8_t *)worker + NLR_WORKER_SELF_OFFSET, &self, sizeof self);
+    }
 }
 
 /* A two-argument callback that is ours in shape but not in identity; used to
  * build registry lookalikes that must be rejected. */
-static void decoy_callback(void *self, uint32_t events)
+static void decoy_callback(void *self, uintptr_t events)
 {
     (void)self;
     (void)events;
@@ -737,6 +745,9 @@ const struct nlr_menu_page nlr_menu_page = {
     .row_count = 64,
     .row_slots = own_row_slots,
     .selected_offset = 0x32,
+#ifdef NLR_TEST_PAGE_REBUILD
+    .scroll_offset = 0x58,
+#endif
     .row_hide = mock_row_hide,
     .reenter_next = OWN_REENTER,
     .page_count = &mock_page_count,
@@ -860,6 +871,150 @@ const struct nlr_menu_setup nlr_menu_setup = {
     .cursor_set = mock_cursor_put,
 };
 
+static uint32_t message_wake_calls;
+static void *message_wake_target;
+static struct nlr_wake_message *message_wake_object;
+
+static int32_t mock_flag_wake(void *flag, struct nlr_wake_message *message)
+{
+    message_wake_calls++;
+    message_wake_target = flag;
+    message_wake_object = message;
+    message->pattern = 2;
+    message->self = message;
+    return 0;
+}
+
+/* A family whose send carries a message (services.h flag_wake): core owns the
+ * message, the kernel may link it, and the callback must recognise it where a
+ * mask-shaped family delivers bits. The body sits below the card/runtime
+ * helpers it uses. */
+static void message_wake_family(void);
+
+static int owner_release_fail_all, owner_allocate_fail_nonnull;
+static uint32_t owner_release_attempts, owner_allocate_attempts, owner_probe_calls;
+static _Alignas(64) uint8_t owner_blocks[8][128];
+static uint32_t owner_block_bytes[8];
+static int32_t owner_allocate_fault(uint32_t bytes, void **out)
+{
+    CHECK(owner_allocate_attempts < 8 && bytes <= 128);
+    uint32_t n = owner_allocate_attempts++;
+    *out = owner_blocks[n]; owner_block_bytes[n] = bytes;
+    return owner_allocate_fail_nonnull ? -31 : NLR_OK;
+}
+static int32_t owner_release_fault(void *request)
+{
+    CHECK(request >= (void *)owner_blocks && request < (void *)(owner_blocks + 8));
+    owner_release_attempts++;
+    return owner_release_fail_all ? -33 : NLR_OK;
+}
+static uint32_t owner_probe(uint32_t bytes)
+{ return owner_probe_calls++ < 2 ? 32u : bytes; }
+static uint64_t owner_grant_end(void *request)
+{
+    for (uint32_t n = 0; n < 8; n++)
+        if (request == owner_blocks[n]) return (uint64_t)(uintptr_t)request + owner_block_bytes[n];
+    return 0;
+}
+static void ownership_faults(void)
+{
+    struct nlr_owner_book book = {0};
+    struct nlr_services s = nlr_services;
+    s.alloc = owner_allocate_fault; s.release = owner_release_fault;
+    owner_allocate_attempts = owner_release_attempts = 0;
+    owner_release_fail_all = owner_allocate_fail_nonnull = 1;
+    CHECK(!nlr_alloc_whole_book(&s, &book, 64));
+    CHECK(book.halted && book.slots[0].state == NLR_OWNER_UNCERTAIN);
+    CHECK(book.slots[0].request == owner_blocks[0]);
+    CHECK(book.slots[0].bytes == 64 && book.slots[0].result == -33);
+    CHECK(nlr_owner_release(&book, s.release, owner_blocks[0]) == NLR_EXEC_RESTORE);
+    CHECK(owner_release_attempts == 1);
+    CHECK(!nlr_alloc_whole_book(&s, &book, 64) && owner_allocate_attempts == 1);
+    memset(&book, 0, sizeof book);
+    owner_allocate_attempts = owner_release_attempts = owner_probe_calls = 0;
+    owner_allocate_fail_nonnull = 0;
+    struct nlr_exec_services books = { .grant_probe = owner_probe, .grant_end = owner_grant_end };
+    CHECK(!nlr_exec_grant_alloc_owned(&books, &book, s.alloc, s.release, 64));
+    CHECK(book.halted && owner_allocate_attempts == 3 && owner_release_attempts == 2);
+    CHECK(book.slots[0].state == NLR_OWNER_UNCERTAIN && book.slots[1].state == NLR_OWNER_UNCERTAIN);
+    CHECK(book.slots[0].request == owner_blocks[0] && book.slots[1].request == owner_blocks[1]);
+    CHECK(book.slots[2].state == NLR_OWNER_LIVE && book.slots[2].request == owner_blocks[2]);
+    CHECK(!nlr_alloc_whole_book(&s, &book, 64) && owner_allocate_attempts == 3);
+    CHECK(nlr_owner_release(&book, s.release, owner_blocks[0]) == NLR_EXEC_RESTORE);
+    CHECK(owner_release_attempts == 2);
+    owner_release_fail_all = 0;
+    CHECK(nlr_owner_release(&book, s.release, owner_blocks[2]) == NLR_OK);
+    CHECK(book.slots[2].state == NLR_OWNER_EMPTY && book.halted);
+    /* Capacity is checked before asking the allocator. */
+    memset(&book, 0, sizeof book);
+    for (uint32_t n = 0; n < NLR_OWNER_SLOTS; n++) book.slots[n].state = NLR_OWNER_LIVE;
+    CHECK(!nlr_alloc_whole_book(&s, &book, 64) && owner_allocate_attempts == 3);
+}
+static const struct nlr_services *early_services;
+static void *early_worker;
+static uint32_t early_calls, early_seen;
+static int32_t wake_early(void *flag, struct nlr_wake_message *token)
+{
+    CHECK(flag == (uint8_t *)early_worker + NLR_WORKER_FLAG_OFFSET);
+    CHECK(token->state & NLR_WAKE_SENDING);
+    early_calls++;
+    uint32_t events = nlr_wake_take(early_services, early_worker, token, (uintptr_t)token);
+    early_seen |= events;
+    if (early_calls == 1) CHECK(nlr_worker_wake(early_services, early_worker, token, 2u) == NLR_OK);
+    nlr_wake_finish(early_services, early_worker, token);
+    CHECK(token->state & NLR_WAKE_SENDING); /* cannot reuse until send returns */
+    return NLR_OK;
+}
+static int32_t wake_rejected(void *flag, struct nlr_wake_message *token)
+{
+    CHECK(flag == (uint8_t *)early_worker + NLR_WORKER_FLAG_OFFSET);
+    CHECK(token->owner == early_worker);
+    early_calls++;
+    return NLR_IO;
+}
+static void wake_token_faults(void)
+{
+    struct nlr_services s = nlr_services;
+    struct nlr_worker worker = {0}, other = {0};
+    struct nlr_wake_message token, foreign;
+    nlr_wake_init(&token, &worker); nlr_wake_init(&foreign, &other);
+    s.wake_family = NLR_WAKE_MESSAGE; s.flag_wake = mock_flag_wake;
+    message_wake_calls = 0;
+    CHECK(nlr_worker_wake(&s, &worker, &token, 1u) == NLR_OK);
+    CHECK(nlr_worker_wake(&s, &worker, &token, 2u) == NLR_OK && message_wake_calls == 1);
+    CHECK(!nlr_wake_take(&s, &worker, &token, (uintptr_t)&foreign));
+    CHECK(!nlr_wake_take(&s, &other, &token, (uintptr_t)&token));
+    CHECK(!nlr_wake_take(&s, &worker, &token, 1u)); /* never mask fallback */
+    CHECK(nlr_wake_take(&s, &worker, &token, (uintptr_t)&token) == 3u);
+    CHECK(!nlr_wake_take(&s, &worker, &token, (uintptr_t)&token));
+    nlr_wake_finish(&s, &other, &token);
+    CHECK(token.state == NLR_WAKE_CONSUMING);
+    nlr_wake_finish(&s, &worker, 0);
+    nlr_wake_finish(&s, &worker, &token);
+    CHECK(token.state == 0);
+    CHECK(nlr_worker_wake(&s, &worker, &token, 1u) == NLR_OK && message_wake_calls == 2);
+    CHECK(nlr_wake_take(&s, &worker, &token, (uintptr_t)&token) == 1u);
+    nlr_wake_finish(&s, &worker, &token);
+    nlr_wake_init(&token, &worker);
+    s.flag_wake = wake_early; early_services = &s; early_worker = &worker;
+    early_calls = early_seen = 0;
+    CHECK(nlr_worker_wake(&s, &worker, &token, 1u) == NLR_OK);
+    CHECK(early_calls == 2 && early_seen == 3u && token.state == 0);
+    /* A rejected send is quarantined: late delivery is not interpreted as
+     * new work and the token's wire is never published a second time. */
+    nlr_wake_init(&token, &worker);
+    s.flag_wake = wake_rejected; early_worker = &worker; early_calls = 0;
+    CHECK(nlr_worker_wake(&s, &worker, &token, 1u) == NLR_IO);
+    CHECK(early_calls == 1 && (token.state & NLR_WAKE_UNCERTAIN));
+    CHECK(!nlr_wake_take(&s, &worker, &token, (uintptr_t)&token));
+    nlr_wake_finish(&s, &worker, &token);
+    CHECK(nlr_worker_wake(&s, &worker, &token, 2u) == NLR_PARTIAL);
+    CHECK(early_calls == 1 && (token.state & NLR_WAKE_UNCERTAIN));
+    CHECK(token.owner == &worker);
+    s.wake_family = NLR_WAKE_MASK;
+    CHECK(!nlr_wake_take(&s, &worker, &token, UINTPTR_MAX));
+}
+
 static int32_t mock_flag_set(void *flag, uint32_t mask)
 {
     flag_set_target = flag;
@@ -901,6 +1056,7 @@ static const struct nlr_platform_services mock_platform = {
 };
 
 const struct nlr_services nlr_services = {
+    .gui_mask_capable = 1,
     .abi = 1,
     .platform = &mock_platform,
     .alloc = mock_alloc,
@@ -1102,6 +1258,7 @@ static void reset_mocks(void)
     memset(registry_table, 0, sizeof registry_table);
     worker_callback = 0;
     worker_init_silent = 0;
+    worker_self_published_by_start = 0;
     flag_set_fail = 0;
     flag_set_mask = 0;
     widget_find_calls = text_store_calls = text_bind_calls = 0;
@@ -1199,6 +1356,109 @@ static void valid_runtime_flow(void)
     CHECK(r->load.state == 0);
     CHECK(trace_last(&r->load, &tag, &value));
     CHECK(tag == 'E' && value == NLR_OK);
+}
+
+static void runtime_discovery_before_worker_start(void)
+{
+    puts("[test] runtime discovery before worker start");
+    reset_mocks();
+    worker_self_published_by_start = 1;
+    struct nlr_runtime *r = 0;
+    CHECK(nlr_runtime_create(&r, &nlr_services, ARENA_CAP) == NLR_OK);
+    CHECK(r != 0);
+    CHECK(nlr_runtime_find(&nlr_services, 0) == r);
+    CHECK(r && !r->constructing);
+    CHECK(r && nlr_owner_book_find(&nlr_services) == &r->owners);
+    uint32_t live_owners = 0;
+    if (r)
+        for (uint32_t n = 0; n < NLR_OWNER_SLOTS; n++)
+            live_owners += r->owners.slots[n].state == NLR_OWNER_LIVE;
+    CHECK(live_owners >= 2); /* arena and directory remain rooted */
+    uint64_t self = 0;
+    if (r)
+        memcpy(&self, r->load.worker.opaque + NLR_WORKER_SELF_OFFSET,
+               sizeof self);
+    CHECK(r && self == (uint64_t)(uintptr_t)r);
+    if (r) {
+        uint64_t absent = 0;
+        memcpy(r->load.worker.opaque + NLR_WORKER_SELF_OFFSET, &absent,
+               sizeof absent);
+        CHECK(nlr_runtime_find(&nlr_services, 0) == 0);
+        memcpy(r->load.worker.opaque + NLR_WORKER_SELF_OFFSET, &self,
+               sizeof self);
+    }
+}
+
+static void message_wake_family(void)
+{
+    printf("[test] message wake family\n");
+    reset_mocks();
+    struct card_spec spec = valid_spec(16);
+    build_card(&spec);
+
+    static _Alignas(NLR_CACHE_LINE) uint8_t arena[ARENA_CAP];
+    struct nlr_load l = {0};
+    struct nlr_task_config task = default_task();
+    struct nlr_services svc = nlr_services;
+    svc.flag_wake = mock_flag_wake;
+    svc.wake_family = NLR_WAKE_MESSAGE;
+    message_wake_calls = 0;
+    message_wake_target = 0;
+    message_wake_object = 0;
+    /* reset_mocks() clears the mask but not the target pointer. */
+    flag_set_target = 0;
+    CHECK(nlr_load_init(&l, &svc, arena, ARENA_CAP, &task) == NLR_OK);
+    /* The mock initializer mirrors the kernel's in-place worker object and,
+     * doing so, rewrites the loader's service pointer from the global table;
+     * the message-capable table is put back for the enqueue under test. */
+    l.svc = &svc;
+    l.path = TEST_PATH;
+
+    CHECK(nlr_load_enqueue_once(&l) == NLR_OK);
+    CHECK(message_wake_calls == 1);
+    CHECK(message_wake_target == l.worker.opaque + NLR_WORKER_FLAG_OFFSET);
+    CHECK(message_wake_object == &l.wake);
+    /* The mask setter is not used for this family. */
+    CHECK(flag_set_target == 0);
+    CHECK(l.wake.pattern == 2);
+    CHECK(l.wake.self == &l.wake);
+    nlr_load_event(&l, (uintptr_t)&l.wake);
+    CHECK(l.state == 0);
+    CHECK(l.last_result == NLR_OK);
+    CHECK(l.image_bytes == 16);
+    CHECK(l.stage == 'V');
+    CHECK(l.wake.state == 0);
+    CHECK(nlr_worker_wake(&svc, &l.worker, &l.wake,
+                           NLR_LOAD_STOP_EVENT) == NLR_OK);
+    CHECK(message_wake_calls == 2 && flag_set_target == 0);
+    nlr_load_event(&l, NLR_LOAD_STOP_EVENT);
+    CHECK(l.wake.state == NLR_WAKE_QUEUED);
+    nlr_load_event(&l, (uintptr_t)&l.wake);
+    CHECK(l.wake.state == 0 && l.state == 0);
+    nlr_load_event(&l, (uintptr_t)&l.wake);
+    CHECK(l.wake.state == 0 && l.state == 0);
+    CHECK(nlr_load_enqueue_once(&l) == NLR_OK);
+    CHECK(message_wake_calls == 3 && flag_set_target == 0);
+    nlr_load_event(&l, (uintptr_t)&l.wake);
+    CHECK(l.wake.state == 0 && l.state == 0 && l.last_result == NLR_OK);
+    /* Not our message: a mask, and zero queues nothing. */
+    nlr_load_event(&l, 0u);
+    CHECK(l.state == 0);
+
+    /* The same loader with the mask-shaped table still uses flag_set, and a
+     * real mask still runs the attempt. */
+    svc.flag_wake = 0;
+    svc.wake_family = NLR_WAKE_MASK;
+    flag_set_target = 0;
+    flag_set_mask = 0;
+    CHECK(nlr_load_enqueue_once(&l) == NLR_OK);
+    CHECK(message_wake_calls == 3);
+    CHECK(flag_set_target == l.worker.opaque + NLR_WORKER_FLAG_OFFSET);
+    CHECK(flag_set_mask == 1);
+    nlr_load_event(&l, 1u);
+    CHECK(l.state == 0);
+    CHECK(l.last_result == NLR_OK);
+    CHECK(l.image_bytes == 16);
 }
 
 static void chunked_read_crosses_cache_chunks(void)
@@ -1478,26 +1738,26 @@ static void partial_construction_is_kept(void)
     CHECK(nlr_runtime_create(&r, &nlr_services, ARENA_CAP) ==
           NLR_PARTIAL);
     CHECK(r != 0); /* retained: kernel-side references may exist */
-    /* runtime struct, program arena, directory buffer */
-    CHECK(alloc_calls == allocs_before + 3);
+    /* The root is registered first; an undiscoverable root never takes children. */
+    CHECK(alloc_calls == allocs_before + 1);
     CHECK(release_calls == releases_before); /* nothing was unwound */
     char tag = 0;
     int32_t value = 0;
-    CHECK(trace_last(&r->load, &tag, &value));
-    CHECK(tag == 'N' && value == NLR_PARTIAL);
+    CHECK(!r->load.ready && r->constructing);
+    (void)tag; (void)value;
 
-    /* A later attempt whose arena allocation fails unwinds completely. */
+    /* A failed child leaves a disabled, discoverable boot root. */
     worker_init_silent = 0;
     r = 0;
     alloc_fail_countdown = 1; /* the struct allocates, the arena fails */
     allocs_before = alloc_calls;
     releases_before = release_calls;
-    CHECK(nlr_runtime_create(&r, &nlr_services, ARENA_CAP) ==
-          NLR_NOT_READY);
-    CHECK(r == 0);
-    /* The arena was never allocated, so only the struct is released and the
-     * directory buffer is never requested. */
-    CHECK(release_calls == releases_before + 1);
+    CHECK(nlr_runtime_create(&r, &nlr_services, ARENA_CAP) == NLR_PARTIAL);
+    CHECK(r != 0 && r->constructing == 2 && r->owners.halted);
+    CHECK(nlr_runtime_find(&nlr_services, 0) == r);
+    CHECK(!r->load.ready);
+    /* Root keeps its book for the boot; no child was allocated. */
+    CHECK(release_calls == releases_before);
     CHECK(alloc_calls == allocs_before + 2);
 }
 
@@ -4897,6 +5157,41 @@ static void setup_cursor_save_and_restore(void)
     mock_cursor_value = 0;
 }
 
+#if defined(NLR_TEST_PAGE_REBUILD) && defined(NLR_STAGE_LOAD_ONLY)
+static void native_scroll_survives_detail_roundtrip(void)
+{
+    reset_mocks();
+    struct card_spec spec = valid_spec(16); build_card(&spec);
+    set_manifest("a | foreground | A | APPS/A.NLB | 2 | z8/3.11\n"
+                 "b | foreground | B | APPS/B.NLB | 2 | z8/3.11\n"
+                 "c | foreground | C | APPS/C.NLB | 2 | z8/3.11\n"
+                 "d | foreground | D | APPS/D.NLB | 2 | z8/3.11\n");
+    _Alignas(8) uint8_t window[NLR_MENU_WINDOW_BYTES] = {0};
+    *(uint16_t *)window = 2;
+    *(uint16_t *)(window + NLR_MENU_WINDOW_ID) = 0x5c9;
+    nlr_page_enter(window);
+    struct nlr_runtime *r = nlr_runtime_find(&nlr_services, 0);
+    CHECK(r && r->directory.count == 4); if (!r) return;
+    *(uint16_t *)(window + 0x58) = 2;
+    *(uint16_t *)(window + 0x32) = 1;
+    struct nlr_menu_nav nav = {window, 0x286, 0};
+    nlr_page_row_action(&nav);
+    CHECK(r->detail_view && r->checked == 3 && r->list_cursor == 3 && r->list_scroll == 2);
+    CHECK(*(uint16_t *)(window + 0x58) == 0);
+    CHECK(*(uint16_t *)(window + 0x32) < mock_page_count);
+    CHECK(nav.next == OWN_STAY && rebuild_calls && present_calls);
+    nlr_page_back_action(&nav);
+    CHECK(!r->detail_view && *(uint16_t *)(window + 0x58) == 2 && *(uint16_t *)(window + 0x32) == 1);
+    /* A shorter list cannot restore an off-the-end viewport/cursor. */
+    nlr_page_row_action(&nav);
+    CHECK(r->detail_view);
+    r->directory.count = 2;
+    nlr_page_back_action(&nav);
+    CHECK(*(uint16_t *)(window + 0x58) <= 1);
+    CHECK((uint32_t)*(uint16_t *)(window + 0x58) + *(uint16_t *)(window + 0x32) == 1);
+}
+#endif
+
 int main(void)
 {
     setup_cursor_maps_to_stock_rows();
@@ -4916,11 +5211,18 @@ int main(void)
 #endif
 #if defined(NLR_STAGE_LOAD_ONLY) || defined(NLR_STAGE_PREPARE_ONLY) || defined(NLR_STAGE_EXEC)
     original_redraw_prepares_current_view_rows();
+#if defined(NLR_TEST_PAGE_REBUILD) && defined(NLR_STAGE_LOAD_ONLY)
+    native_scroll_survives_detail_roundtrip();
+#endif
 #endif
     native_list_declarations_fail_closed();
     CHECK(page_resources.publish && !page_publish_calls);
     write_access_refused_without_the_services();
     valid_runtime_flow();
+    runtime_discovery_before_worker_start();
+    message_wake_family();
+    wake_token_faults();
+    ownership_faults();
     chunked_read_crosses_cache_chunks();
     format_rejections();
     bounds_rejections();

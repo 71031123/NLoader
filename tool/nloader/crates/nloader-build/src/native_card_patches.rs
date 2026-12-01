@@ -37,6 +37,20 @@ pub(crate) fn generate(
             .ok_or_else(|| Error::Object(format!("native card image lacks {symbol}")))?;
         patches.push(branch_patch(profile, payload, name, site, callee, target)?);
     }
+    if profile.identity.model == "z6iii" {
+        if let Ok(patch) = branch_patch(
+            profile,
+            payload,
+            "menu_active",
+            0x4052_9010,
+            card.menu.callee,
+            *symbols
+                .get("nlr_native_card_menu_present_checkpoint")
+                .ok_or_else(|| Error::Object("native card image lacks nlr_native_card_menu_present_checkpoint".into()))?,
+        ) {
+            patches.push(patch);
+        }
+    }
     let target = *symbols
         .get("nlr_native_card_reply_observe")
         .ok_or_else(|| Error::Object("native reply observer is missing".into()))?;
@@ -134,6 +148,7 @@ mod tests {
     fn profile() -> Profile {
         let mut p = Profile::draft("Z8", "3.11");
         p.memory = Memory {
+            native_ram: Vec::new(),
             xip_base: Some(0x1000),
             module_size: Some(4),
             link_base: Some(0x2000),

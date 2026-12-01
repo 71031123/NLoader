@@ -687,11 +687,11 @@ fn gui_turn_bytes_are_checked_against_the_module() {
  * window's own alias, clear of the module's image and of every other
  * address the profile names; the module must hold the stock words. */
 fn movz(reg: u32, imm: u32) -> u32 {
-    0xd280_0000 | imm << 5 | reg
+    0xd280_0000 | (imm << 5) | reg
 }
 
 fn movk16(reg: u32, imm: u32) -> u32 {
-    0xf2a0_0000 | imm << 5 | reg
+    0xf2a0_0000 | (imm << 5) | reg
 }
 
 fn copy_pair(reg: u32, value: u32) -> Vec<u8> {

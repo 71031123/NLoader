@@ -5,6 +5,63 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+
+const Z63_EXIT_BODIES: &[(&str, u32)] = &[
+    ("menu_exit_dispatch", 536),
+    ("menu_exit_window", 44),
+    ("menu_exit_window_helper", 44),
+    ("menu_exit_state_handler", 32),
+    ("menu_exit_state1", 928),
+];
+const Z63_BODIES: &[(&str, u32)] = &[
+    ("claim", 48),
+    ("submit_frame", 264),
+    ("submit_wrapper", 132),
+    ("dispatcher", 3508),
+    ("lock", 64),
+    ("unlock", 84),
+    ("open", 656),
+    ("read", 656),
+    ("write", 2168),
+    ("seek", 48),
+    ("close", 392),
+    ("stat", 696),
+    ("lookup", 1992),
+    ("volume_sync", 1884),
+    ("volume_index", 124),
+    ("volume_ready", 96),
+    ("slot_flush", 48),
+    ("slot_table_init", 140),
+    ("slot_table_set", 24),
+    ("slot_install", 120),
+    ("flush_hook_register", 24),
+    ("open_middleware", 96),
+    ("media_lookup", 116),
+    ("mount", 96),
+    ("unmount", 72),
+    ("menu_getter", 20),
+    ("menu_loop", 644),
+    ("menu_init", 32),
+    ("menu_prepare", 272),
+    ("fcb_get", 124),
+    ("file_set_decode", 1720),
+    ("file_set_lookup", 4296),
+    ("open_lookup", 424),
+    ("chain_end", 344),
+    ("clean_source", 28),
+    ("clean_helper", 100),
+    ("volume_lock", 36),
+    ("volume_unlock", 36),
+    ("low_unmount", 216),
+    ("low_unmount_format", 128),
+    ("low_unmount_rebuild", 2808),
+    ("low_unmount_repair", 252),
+    ("low_unmount_format_core", 816),
+    ("reply_wait", 48),
+    ("reply_kernel_wait", 648),
+    ("reply_kernel_match", 40),
+];
+
 const EXIT_BODIES: &[(&str, u32)] = &[
     ("menu_exit_dispatch", 536),
     ("menu_exit_window", 44),
@@ -191,9 +248,10 @@ impl Profile {
         // the root may be on either stock volume, A: or B:. Which slot the
         // letter names is checked against the stock slot table's own volume
         // names in validate_native_card_bytes.
+        let is_z8 = self.identity.model == "Z8" && self.identity.firmware == "3.11";
+        let is_z6iii = self.identity.model == "z6iii" && self.identity.firmware == "2.00";
         if mode != BuildMode::Exec
-            || self.identity.model != "Z8"
-            || self.identity.firmware != "3.11"
+            || (!is_z8 && !is_z6iii)
             || self.abi.fs != Some(FsFamily::Z8FileV1)
             || !self
                 .storage
@@ -241,9 +299,10 @@ impl Profile {
             ("low_unmount_format", 0x34),
             ("low_unmount_rebuild", 0x34),
             ("low_unmount_repair", 0x28),
-            ("low_unmount_format_core", 0xb4),
+            ("low_unmount_format_core", if is_z6iii { 0xb8 } else { 0xb4 }),
         ]
         .map(|(name, at)| card.entry(name).and_then(|entry| entry.checked_add(at)));
+        let expected_wait_off = if is_z6iii { 0xe0 } else { 0xec };
         if card.low_unmount_call_sites.len() != 4
             || card
                 .low_unmount_call_sites
@@ -252,7 +311,7 @@ impl Profile {
                 .map(Some)
                 .collect::<Vec<_>>()
                 != expected_low_sites
-            || card.rpc.wait_call_site != card.submit_frame.saturating_add(0xec)
+            || card.rpc.wait_call_site != card.submit_frame.saturating_add(expected_wait_off)
         {
             report.add(
                 "services.native_card.rpc",
@@ -260,8 +319,13 @@ impl Profile {
                 "all four original low-unmount edges and the actual submit wait must be observed",
             );
         }
+        if is_z6iii && card.menu.wake_flag_set.is_none_or(|a| a % 4 != 0 || !self.memory.is_xip_range(a, 4)) {
+            report.add("services.native_card.menu.wake_flag_set", IssueKind::Missing, "Z6III 2.00 native card requires aligned XIP wake_flag_set");
+        }
+        let exit_bodies_spec = if is_z6iii { Z63_EXIT_BODIES } else { EXIT_BODIES };
+        let expected_menu_press = if is_z6iii { 0x33b } else { 0x27e };
         if let Some(exit) = &card.menu.exit_menu {
-            if exit.menu_press_code != 0x27e
+            if exit.menu_press_code != expected_menu_press
                 || exit.gui_state != card.menu.worker_record.saturating_add(0xd0)
                 || self
                     .menu
@@ -273,7 +337,7 @@ impl Profile {
                 report.add("services.native_card.menu.exit_menu",IssueKind::Conflict,"original MENU dispatch requires the own window and original 32-bit GUI-state field");
             }
             let names: BTreeSet<_> = exit.bodies.iter().map(|e| e.name.as_str()).collect();
-            for (name, size) in EXIT_BODIES {
+            for (name, size) in exit_bodies_spec {
                 let e = exit.bodies.iter().find(|e| e.name == *name);
                 if e.is_none_or(|e| {
                     e.length != *size
@@ -287,7 +351,7 @@ impl Profile {
                     report.add(format!("services.native_card.menu.exit_menu.bodies.{name}"),IssueKind::Missing,"optional native MENU restoration requires every complete original body and fingerprint");
                 }
             }
-            if names.len() != EXIT_BODIES.len() || exit.bodies.len() != EXIT_BODIES.len() {
+            if names.len() != exit_bodies_spec.len() || exit.bodies.len() != exit_bodies_spec.len() {
                 report.add(
                     "services.native_card.menu.exit_menu.bodies",
                     IssueKind::Invalid,
@@ -311,7 +375,11 @@ impl Profile {
             l.volume_state_offset,
             l.volume_type_offset,
             l.exfat_type,
-        ) != (2, 0xc0, 0, 0x10, 0x50, 0x52, 4)
+        ) != if is_z6iii {
+            (2, 0xe0, 0, 0x10, 0x70, 0x72, 4)
+        } else {
+            (2, 0xc0, 0, 0x10, 0x50, 0x52, 4)
+        }
             || (
                 l.media_count,
                 l.media_stride,
@@ -350,7 +418,11 @@ impl Profile {
             l.volume_sector_shift_offset,
             l.volume_cluster_shift_offset,
             l.volume_cluster_heap_offset,
-        ) != (0x54, 0x60, 0x3c, 0x3e, 0x80)
+        ) != if is_z6iii {
+            (0x74, 0x80, 0x3c, 0x3e, 0xa0)
+        } else {
+            (0x54, 0x60, 0x3c, 0x3e, 0x80)
+        }
         {
             report.add(
                 "services.native_card.layout.geometry",
@@ -399,10 +471,11 @@ impl Profile {
                 );
             }
         }
+        let bodies_spec = if is_z6iii { Z63_BODIES } else { BODIES };
         let mut seen = BTreeSet::new();
         for body in &card.bodies {
             let body_field = format!("services.native_card.bodies.{}", body.name);
-            let required = BODIES.iter().find(|(name, _)| *name == body.name);
+            let required = bodies_spec.iter().find(|(name, _)| *name == body.name);
             if required.is_none() || !seen.insert(body.name.as_str()) {
                 report.add(
                     &body_field,
@@ -439,7 +512,7 @@ impl Profile {
                 );
             }
         }
-        for (name, _) in BODIES {
+        for (name, _) in bodies_spec {
             if !seen.contains(name) {
                 report.add(
                     format!("services.native_card.bodies.{name}"),
@@ -505,6 +578,10 @@ impl Profile {
                     "complete native primitive differs from the official image",
                 );
             }
+        }
+        if self.identity.model == "z6iii" && self.identity.firmware == "2.00" {
+            self.validate_z6iii_native_card_bytes(card, &slice, &body, report);
+            return;
         }
         let check = |ok: bool, name: &str, report: &mut ValidationReport| {
             if !ok {
@@ -772,6 +849,220 @@ impl Profile {
         }
     }
 
+
+    fn validate_z6iii_native_card_bytes<'a>(
+        &self,
+        card: &NativeCardServices,
+        slice: &impl Fn(u64, u64) -> Option<&'a [u8]>,
+        body: &impl Fn(&str) -> Option<&'a [u8]>,
+        report: &mut ValidationReport,
+    ) {
+        let check = |ok: bool, name: &str, report: &mut ValidationReport| {
+            if !ok {
+                report.add(
+                    format!("services.native_card.{name}"),
+                    IssueKind::Conflict,
+                    "Z6III 2.00 native instruction semantics do not bind the declared contract",
+                );
+            }
+        };
+        check(
+            body("claim").is_some_and(|b| {
+                address(b, [0, 4, 8, 12], 9, card.callback_table)
+                    && words(
+                        b,
+                        0x10,
+                        &[
+                            0xf940012a, 0xb400006a, 0x12800000, 0xd65f03c0, 0xaa0003e8, 0x2a1f03e0,
+                            0xf9000128, 0xd65f03c0,
+                        ],
+                    )
+            }),
+            "claim",
+            report,
+        );
+        check(
+            body("submit_wrapper").is_some_and(|b| {
+                address(b, [0x2c, 0x30, 0x34, 0x38], 8, card.callback_table)
+                    && word(b, 0x1c) == Some(0x52802302)
+                    && word(b, 0x64).and_then(|w| bl_target(card.submit_wrapper + 0x64, w))
+                        == Some(card.submit_frame)
+            }),
+            "submit_wrapper",
+            report,
+        );
+        check(
+            body("dispatcher").is_some_and(|b| {
+                address(b, [0x34, 0x38, 0x3c, 0x40], 9, card.dispatch_table)
+                    && address(b, [0xa60, 0xa68, 0xa70, 0xa78], 9, card.callback_table)
+            }),
+            "dispatcher",
+            report,
+        );
+        let dispatch_matches = slice(card.dispatch_table + 31 * 2, 2).is_some_and(|b| {
+            let rel = u64::from(u16::from_le_bytes(b.try_into().unwrap()));
+            card.dispatcher + 0x54 + rel * 4 == card.dispatcher + 0xa58
+        });
+        check(dispatch_matches, "dispatch_table", report);
+        check(
+            body("open_middleware").is_some_and(|b| {
+                address(b, [0xc, 0x14, 0x1c, 0x24], 22, card.mutex)
+                    && word(b, 0x2c).and_then(|w| {
+                        bl_target(card.entry("open_middleware").unwrap_or(0) + 0x2c, w)
+                    }) == Some(card.lock)
+                    && word(b, 0x48).and_then(|w| {
+                        bl_target(card.entry("open_middleware").unwrap_or(0) + 0x48, w)
+                    }) == Some(card.unlock)
+            }),
+            "mutex",
+            report,
+        );
+        check(
+            body("stat").is_some_and(|b| {
+                word(b, 0x154).and_then(|w| bl_target(card.stat + 0x154, w)) == card.entry("lookup")
+            }),
+            "stat",
+            report,
+        );
+        check(
+            body("volume_index").is_some_and(|b| {
+                address(b, [0x10, 0x18, 0x20, 0x30], 22, card.layout.volume_table)
+            }) && body("volume_ready").is_some_and(|b| {
+                address(b, [0x20, 0x28, 0x2c, 0x30], 9, card.layout.volume_table)
+                    && word(b, 0x38) == Some(0x3941c129)
+            }),
+            "layout.volume_table",
+            report,
+        );
+        check(
+            body("media_lookup")
+                .is_some_and(|b| address(b, [0x14, 0x1c, 0x24, 0x30], 9, card.layout.media_table)),
+            "layout.media_table",
+            report,
+        );
+        check(
+            body("fcb_get").is_some_and(|b| {
+                address(b, [0x24, 0x2c, 0x34, 0x38], 9, card.layout.fcb_table)
+                    && words(b, 0x10, &[0x7100051f, 0xf900005f, 0x5400028c, 0x7100743f])
+            }),
+            "fcb_get",
+            report,
+        );
+        check(
+            body("clean_helper").is_some_and(|b| {
+                word(b, 0x44) == Some(0xd50b7e28) && word(b, 0x50) == Some(0xd5033f9f)
+            }),
+            "clean_source",
+            report,
+        );
+        check(
+            slice(card.rpc.wait_call_site, 4)
+                .and_then(|v| word(v, 0))
+                .and_then(|w| bl_target(card.rpc.wait_call_site, w))
+                == Some(card.rpc.wait_callee)
+                && body("submit_frame").is_some_and(|b| {
+                    address(b, [0x68, 0x78, 0x88, 0x98], 20, card.rpc.reply_flag)
+                        && address(b, [0x6c, 0x7c, 0x8c, 0x9c], 22, card.rpc.shared_frame)
+                })
+                && body("reply_wait").is_some_and(|b| {
+                    word(b, 0x1c).and_then(|w| bl_target(card.rpc.wait_callee + 0x1c, w))
+                        == card.entry("reply_kernel_wait")
+                }),
+            "rpc",
+            report,
+        );
+        for &site in &card.low_unmount_call_sites {
+            check(
+                slice(site, 4)
+                    .and_then(|v| word(v, 0))
+                    .and_then(|w| bl_target(site, w))
+                    == Some(card.low_unmount),
+                "low_unmount_call_sites",
+                report,
+            );
+        }
+        let table_base = body("slot_table_set").and_then(|b| {
+            (word(b, 16) == Some(0xf9000100) && word(b, 20) == Some(0xd65f03c0))
+                .then(|| constant(b, [0, 4, 8, 12], 8))
+                .flatten()
+        });
+        check(
+            table_base.is_some()
+                && body("slot_flush").is_some_and(|b| constant(b, [0, 8, 12, 16], 8) == table_base)
+                && body("slot_install").is_some_and(|b| {
+                    let install = card.entry("slot_install").unwrap_or(0);
+                    word(b, 4).and_then(|w| bl_target(install + 4, w)) == card.entry("slot_table_init")
+                        && word(b, 8).and_then(|w| bl_target(install + 8, w)) == card.entry("slot_table_set")
+                        && word(b, 0x2c).and_then(|w| bl_target(install + 0x2c, w)) == card.entry("flush_hook_register")
+                }),
+            "slot_flush_hook",
+            report,
+        );
+        if let Some(exit) = &card.menu.exit_menu {
+            check(
+                body("menu_exit_state_handler").is_some_and(|b| {
+                    word(b, 0) == Some(0xb940d008) && word(b, 8) == Some(0xf9406d03)
+                }) && slice(card.menu.worker_record + 0xe0, 8).is_some_and(|b| {
+                    Some(u64::from_le_bytes(b.try_into().unwrap()))
+                        == card.entry("menu_exit_state1")
+                }),
+                "menu.exit_menu.gui_state",
+                report,
+            );
+            check(
+                body("menu_exit_window").is_some_and(|b| {
+                    word(b, 0x18).and_then(|w| bl_target(exit.current_window + 0x18, w))
+                        == card.entry("menu_exit_window_helper")
+                }),
+                "menu.exit_menu.current_window",
+                report,
+            );
+        }
+        let m = &card.menu;
+        check(
+            body("menu_getter").is_some_and(|b| word(b, 16) == Some(0xd65f03c0))
+                && body("menu_loop").is_some_and(|b| {
+                    address(b, [0x20, 0x28, 0x30, 0x48], 22, m.worker_record)
+                        && word(b, 0x34) == Some(0x12a00893)
+                }),
+            "menu",
+            report,
+        );
+        check(
+            slice(m.worker_record, 0x100).is_some_and(|b| {
+                hash_matches(&sha256(b), &m.worker_record_sha256)
+                    && [
+                        (0x58, "menu_init"),
+                        (0x60, "menu_prepare"),
+                        (0x68, "menu_loop"),
+                    ]
+                    .iter()
+                    .all(|(at, name)| {
+                        b.get(*at..*at + 8).is_some_and(|v| {
+                            u64::from_le_bytes(v.try_into().unwrap())
+                                == card.entry(name).unwrap_or(0)
+                        })
+                    })
+            }),
+            "menu.worker_record",
+            report,
+        );
+        for (name, site, callee) in [
+            ("mount", card.mount.call_site, card.mount.callee),
+            ("unmount", card.unmount.call_site, card.unmount.callee),
+            ("menu", card.menu.call_site, card.menu.callee),
+        ] {
+            check(
+                slice(site, 4)
+                    .and_then(|b| word(b, 0))
+                    .and_then(|w| bl_target(site, w))
+                    == Some(callee),
+                name,
+                report,
+            );
+        }
+    }
+
     /// The stock per-slot flush, bound instruction by instruction:
     /// - slot_install builds the slot table (slot_table_init, then
     ///   slot_table_set stores its base), walks `slot_count` slots, and
@@ -902,6 +1193,7 @@ mod tests {
         profile.abi.fs = Some(FsFamily::Z8FileV1);
         profile.storage.root = Some("A:\\NLOADER\\".into());
         profile.memory = Memory {
+            native_ram: Vec::new(),
             xip_base: Some(0x1000),
             module_size: Some(0x40000),
             segments: vec![MemorySegment {
@@ -1031,6 +1323,7 @@ mod tests {
                 callee: entry("menu_getter"),
                 wake_mask: 8,
                 target_context_offset: 0x48,
+                wake_flag_set: None,
                 worker_record: 0x2b000,
                 worker_record_sha256: "00".repeat(32),
                 exit_menu: None,
@@ -1438,5 +1731,16 @@ mod tests {
         assert!(slot_issues(&q, &module)
             .iter()
             .any(|f| f == "services.native_card.layout.exfat_type"));
+    }
+    #[test]
+    fn z63_native_card_cannot_borrow_message_wakes_as_gui_mask_capability() {
+        let mut p = fixture();
+        p.abi.task = Some(crate::TaskFamily::Z63WorkerV1);
+        let mut report = ValidationReport::default();
+        p.validate_wake_capabilities(BuildMode::LoadOnly, &mut report);
+        assert!(report
+            .issues
+            .iter()
+            .any(|i| i.field == "services.native_card" && i.kind == IssueKind::Unsupported));
     }
 }

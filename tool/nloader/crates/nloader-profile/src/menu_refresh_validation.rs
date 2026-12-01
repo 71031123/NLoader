@@ -164,6 +164,7 @@ mod tests {
             row_hide: None,
             row_hide_stock: vec![],
             selected_offset: None,
+            scroll_offset: None,
             viewport_bottom: None,
             row_words: Vec::new(),
             style_page: None,

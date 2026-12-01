@@ -488,7 +488,7 @@ static void test_bundle(void)
 static void none(void *object) { (void)object; }
 static void touch_fn(uint32_t a, void *b) { (void)a; (void)b; }
 static uint64_t set_fn(uint32_t tagged, uint32_t value) { return (uint64_t)tagged + value; }
-static void w_init(void *w, void (*entry)(void *, uint32_t), uint32_t mask,
+static void w_init(void *w, void (*entry)(void *, uintptr_t), uint32_t mask,
                    struct nlr_task_config *c)
 { (void)w; (void)entry; (void)mask; (void)c; }
 static void w_start(void *w) { (void)w; }

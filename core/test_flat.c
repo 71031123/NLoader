@@ -4,6 +4,9 @@
  * executable; the entry is called with the given argument; the blocks
  * stay. */
 #include "nlr/exec.h"
+
+struct nlr_owner_book *nlr_owner_book_find(const struct nlr_services *services)
+{ (void)services; return 0; }
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>

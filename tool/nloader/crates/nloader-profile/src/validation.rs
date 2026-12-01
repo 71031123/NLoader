@@ -138,6 +138,10 @@ impl Profile {
         self.validate_memory(&mut report);
         self.validate_program_arena(&mut report);
         self.validate_services(&mut report);
+        if let Err(heap) = self.resolve_mem_arena() {
+            report.issues.extend(heap.issues);
+        }
+        self.validate_wake_capabilities(mode, &mut report);
         self.validate_service_fingerprints(mode, &mut report);
         self.validate_task(mode, &mut report);
         self.validate_execution(mode, &mut report);
@@ -667,7 +671,9 @@ impl Profile {
                     "at most 15 keys: one per NLR_KEY_* bit",
                 );
             }
-            if program.input_slot.is_some() != program.input_original.is_some() {
+            if program.input_slot.is_some() != program.input_original.is_some()
+                && !(self.services.input.is_some() && program.input_slot.is_none() && program.input_original.is_some())
+            {
                 report.add(
                     "services.program.input_slot",
                     IssueKind::Invalid,
@@ -779,10 +785,9 @@ impl Profile {
         // Everything this loader writes has to leave the data cache before
         // another master reads it: the card's DMA behind a file write, an
         // instruction fetch after a code patch. Only the profile knows
-        // which of a body's cache entries writes back instead of
-        // discarding, and reusing the maintenance a read ends with happens
-        // to be right on the Z 6III while silently losing every write on a
-        // model where that entry is an invalidate.
+        // which cache entry writes back instead of discarding. Z6III
+        // read-end IVAC and write-back CVAC are separate operations;
+        // invalidate must never substitute for an explicit clean service.
         if (self.services.fs_write.is_some() || self.services.code.is_some())
             && self.services.dcache_clean.is_none()
         {
@@ -805,6 +810,15 @@ impl Profile {
                 IssueKind::Invalid,
                 "creating a file needs the write wrapper and the created file's attributes",
             );
+        }
+        if let Some(arena) = self.services.mem_arena {
+            if arena % 8 != 0 || self.memory.segment_for_address(arena, 8).is_ok() {
+                report.add(
+                    "services.mem_arena",
+                    IssueKind::OutOfBounds,
+                    "mem_arena must be an 8-byte aligned RAM object outside mapped module segments",
+                );
+            }
         }
         self.validate_code_window(report);
         self.validate_heap_record(report);
@@ -979,7 +993,7 @@ impl Profile {
                 || bytes % 8 != 0
                 || [next, base, size]
                     .iter()
-                    .any(|off| off % 8 != 0 || off + 8 > bytes)
+                    .any(|off| off % 8 != 0 || off.checked_add(8).is_none_or(|end| end > bytes))
                 || next == base
                 || base == size
                 || next == size
